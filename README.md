@@ -16,11 +16,12 @@ hypno-pipeline/
   models/                        # GGUF model (gemma-4-31B-it-abliterated-Q4_K_M.gguf)
   downloads/                     # Archives, Hugging Face cache (Qwen3-TTS, faster-whisper), uv cache, logs
   bin/                           # Portable llama-server (CUDA) and ffmpeg/ffprobe
-  prompts/                       # System prompts (classic trance & mantra/affirmations, full and compact)
-  briefs/                        # Markdown session briefs
-  scripts/                       # Generated and edited tagged scripts
-  output/                        # Rendered MP3/FLAC audio (and optional per-line chunks)
-  cache/                         # Per-line TTS WAV cache
+  prompts/                       # Built-in system prompts (classic trance & mantra/affirmations, full and compact)
+  saved_prompts/                 # Private user-saved prompts & progressions (gitignored)
+  briefs/                        # Markdown session briefs (user briefs gitignored)
+  scripts/                       # Generated and edited tagged scripts (user scripts gitignored)
+  output/                        # Rendered MP3/FLAC audio (gitignored)
+  cache/                         # Per-line TTS WAV cache (gitignored)
   start_llm.ps1                  # Starts llama-server with tuned GPU offload
   start_app.ps1                  # Launches the Hypno Studio local web UI
   app.py                         # FastAPI backend for the local web UI
@@ -47,6 +48,7 @@ Or run directly with Python:
 
 The web UI supports:
 - Switching between **Classic Trance** (guided induction, deepener, suggestions, reinforcement, emergence) and **Mantra & Affirmations** (subconscious framing and paced listener repetition over time)
+- Saving, loading, progressing (**Save Next** auto-increments version numbers), and deleting prompts locally in `saved_prompts/` (preserving style, mode, and length; fully excluded from Git)
 - Freeform prompts or structured Markdown briefs (loadable from `briefs/`)
 - Viewing, editing, reloading, and saving the system prompt (`full` or `compact`) for either style
 - Live-streamed script generation, inline editing, and one-click `Lint & Fix`

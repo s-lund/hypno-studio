@@ -49,6 +49,7 @@
           <div>
             <span class="step-badge">1</span>
             <h2>Prompt</h2>
+            <span id="prompt-dirty" class="badge badge-warn hidden">Unsaved edits</span>
           </div>
           <div class="header-controls">
             <select id="brief-select" class="select select-sm" aria-label="Load existing brief">
@@ -66,6 +67,33 @@
           <label class="field-label">Session Style</label>
           <div id="style-grid" class="style-grid" role="radiogroup" aria-label="Session style">
             <!-- Populated dynamically from /api/status -->
+          </div>
+        </div>
+
+        <div class="prompt-library" aria-label="Saved prompts">
+          <div class="prompt-library-row">
+            <select id="saved-prompt-select" class="select select-sm prompt-library-select" aria-label="Load saved prompt">
+              <option value="">Saved prompts…</option>
+            </select>
+            <button id="delete-prompt-btn" class="btn btn-ghost btn-sm" type="button" disabled title="Delete the selected saved prompt">
+              Delete
+            </button>
+          </div>
+          <div class="prompt-library-row">
+            <input
+              id="prompt-name-input"
+              class="input input-sm prompt-name-input"
+              type="text"
+              maxlength="120"
+              placeholder="Prompt name (e.g. topic_step_1)"
+              aria-label="Saved prompt name"
+            />
+            <button id="save-prompt-btn" class="btn btn-secondary btn-sm" type="button" title="Save prompt locally in saved_prompts/ (excluded from Git)">
+              Save
+            </button>
+            <button id="save-next-prompt-btn" class="btn btn-ghost btn-sm" type="button" title="Save as the next progression step (auto-increments version number)">
+              Save Next
+            </button>
           </div>
         </div>
 

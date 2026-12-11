@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -235,6 +236,129 @@ class TestAppAPI(unittest.TestCase):
 
         r_bad = self.client.get("/api/briefs/..%5CREADME.md")
         self.assertEqual(r_bad.status_code, 400)
+
+    def test_saved_prompts_crud_and_security(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            saved_dir = Path(td) / "saved_prompts"
+            with mock.patch.object(app_mod, "SAVED_PROMPTS_DIR", saved_dir), \
+                 mock.patch.object(self.mgr, "get_vram", return_value=None), \
+                 mock.patch.object(self.mgr, "is_llm_running", return_value=False):
+                # Initially empty
+                r_init = self.client.get("/api/prompts")
+                self.assertEqual(r_init.status_code, 200)
+                self.assertEqual(r_init.json()["prompts"], [])
+
+                # Save step 1 (classic)
+                r_save1 = self.client.post(
+                    "/api/prompts/save",
+                    json={
+                        "name": "calm_series_1",
+                        "prompt": "Guide a five-minute relaxation session focusing on breathing.",
+                        "style": "classic",
+                        "mode": "freeform",
+                        "max_tokens": 1536,
+                    },
+                )
+                self.assertEqual(r_save1.status_code, 200)
+                body1 = r_save1.json()
+                self.assertTrue(body1["saved"])
+                self.assertEqual(body1["filename"], "calm_series_1.json")
+                self.assertEqual(len(body1["prompts"]), 1)
+
+                # Save step 2 (mantra progression)
+                r_save2 = self.client.post(
+                    "/api/prompts/save",
+                    json={
+                        "name": "calm_series_2",
+                        "prompt": "Progress the previous breathing anchor with three short mantras.",
+                        "style": "mantra",
+                        "mode": "auto",
+                        "max_tokens": 5120,
+                    },
+                )
+                self.assertEqual(r_save2.status_code, 200)
+                self.assertEqual(r_save2.json()["filename"], "calm_series_2.json")
+
+                # Status exposes metadata only (not prompt text)
+                r_status = self.client.get("/api/status")
+                self.assertEqual(r_status.status_code, 200)
+                listed = r_status.json()["saved_prompts"]
+                self.assertEqual(len(listed), 2)
+                for item in listed:
+                    self.assertNotIn("prompt", item)
+
+                # Load saved prompt restores full payload
+                r_load = self.client.get("/api/prompts/calm_series_2.json")
+                self.assertEqual(r_load.status_code, 200)
+                loaded = r_load.json()
+                self.assertEqual(loaded["name"], "calm_series_2")
+                self.assertEqual(loaded["style"], "mantra")
+                self.assertEqual(loaded["mode"], "auto")
+                self.assertEqual(loaded["max_tokens"], 5120)
+                self.assertIn("three short mantras", loaded["prompt"])
+
+                # Overwrite existing prompt
+                r_upd = self.client.post(
+                    "/api/prompts/save",
+                    json={
+                        "name": "calm_series_1",
+                        "prompt": "Updated step one prompt text.",
+                        "style": "classic",
+                        "mode": "brief",
+                        "max_tokens": 3072,
+                    },
+                )
+                self.assertEqual(r_upd.status_code, 200)
+                r_load1 = self.client.get("/api/prompts/calm_series_1.json")
+                self.assertEqual(r_load1.json()["prompt"], "Updated step one prompt text.\n")
+                self.assertEqual(r_load1.json()["mode"], "brief")
+
+                # Path traversal & invalid names rejected
+                self.assertEqual(self.client.get("/api/prompts/..%5Cstudio_settings.json").status_code, 400)
+                self.assertEqual(self.client.get("/api/prompts/not_json.txt").status_code, 400)
+                self.assertEqual(
+                    self.client.post(
+                        "/api/prompts/save",
+                        json={"name": "   ", "prompt": "Something"},
+                    ).status_code,
+                    400,
+                )
+
+                # Delete saved prompt
+                r_del = self.client.delete("/api/prompts/calm_series_1.json")
+                self.assertEqual(r_del.status_code, 200)
+                self.assertTrue(r_del.json()["deleted"])
+                self.assertEqual([p["filename"] for p in r_del.json()["prompts"]], ["calm_series_2.json"])
+                self.assertEqual(self.client.get("/api/prompts/calm_series_1.json").status_code, 404)
+
+    def test_gitignore_excludes_all_user_created_content(self) -> None:
+        must_ignore = [
+            "saved_prompts/my_private_prompt.json",
+            "briefs/private_topic.md",
+            "scripts/private_session.txt",
+            "prompts/custom_system.txt",
+            "output/private_session.mp3",
+            "output/session_chunks/chunks.json",
+            "cache/line_hash.wav",
+            "studio_settings.json",
+            "stray_recording.mp3",
+            "stray_audio.wav",
+            "stray_audio.flac",
+        ]
+        for rel_path in must_ignore:
+            proc = subprocess.run(
+                ["git", "check-ignore", "--no-index", rel_path],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected '{rel_path}' to be gitignored, but git check-ignore returned {proc.returncode}",
+            )
+
 
     def test_lint_endpoint_fixes_numbers_and_adds_tags(self) -> None:
         resp = self.client.post(

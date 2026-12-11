@@ -36,6 +36,7 @@ import run_session as session_mod
 PROJECT_ROOT = Path(__file__).resolve().parent
 WEB_DIR = PROJECT_ROOT / "web"
 PROMPTS_DIR = PROJECT_ROOT / "prompts"
+SAVED_PROMPTS_DIR = PROJECT_ROOT / "saved_prompts"
 BRIEFS_DIR = PROJECT_ROOT / "briefs"
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
@@ -255,6 +256,77 @@ def try_parse_structured_brief(prompt_text: str) -> gen_mod.SessionBrief | None:
         return None
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def sanitize_prompt_stem(raw_name: str) -> str:
+    """Clean a user-supplied saved-prompt name into a safe filename stem."""
+    cleaned = INVALID_FILENAME_CHARS_RE.sub("_", raw_name.strip())
+    if cleaned.lower().endswith(".json"):
+        cleaned = cleaned[:-5]
+    cleaned = cleaned.strip(" .")
+    if not cleaned or ".." in cleaned:
+        raise HTTPException(status_code=400, detail="Prompt name cannot be empty.")
+    return cleaned
+
+
+def _normalize_saved_prompt_payload(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    style = str(data.get("style", DEFAULT_SESSION_STYLE)).strip().lower()
+    if style not in SESSION_STYLE_IDS:
+        style = DEFAULT_SESSION_STYLE
+    mode = str(data.get("mode", "auto")).strip().lower()
+    if mode not in ("auto", "freeform", "brief"):
+        mode = "auto"
+    try:
+        max_tokens = int(data.get("max_tokens", 3072))
+    except (TypeError, ValueError):
+        max_tokens = 3072
+    max_tokens = max(256, min(8192, max_tokens))
+    name = str(data.get("name") or path.stem).strip() or path.stem
+    updated_at = str(data.get("updated_at") or "").strip()
+    if not updated_at:
+        updated_at = datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
+    prompt_text = str(data.get("prompt") or "")
+    return {
+        "filename": path.name,
+        "stem": path.stem,
+        "name": name,
+        "prompt": prompt_text,
+        "style": style,
+        "mode": mode,
+        "max_tokens": max_tokens,
+        "updated_at": updated_at,
+    }
+
+
+def list_saved_prompts() -> list[dict[str, Any]]:
+    """Return metadata for user-saved prompts sorted most-recent first."""
+    if not SAVED_PROMPTS_DIR.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for path in SAVED_PROMPTS_DIR.glob("*.json"):
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        norm = _normalize_saved_prompt_payload(path, raw)
+        items.append(
+            {
+                "filename": norm["filename"],
+                "stem": norm["stem"],
+                "name": norm["name"],
+                "style": norm["style"],
+                "mode": norm["mode"],
+                "max_tokens": norm["max_tokens"],
+                "updated_at": norm["updated_at"],
+            }
+        )
+    items.sort(key=lambda it: it["name"].lower())
+    items.sort(key=lambda it: it["updated_at"], reverse=True)
+    return items
 
 
 def list_files_sorted(directory: Path, suffix: str) -> list[dict[str, Any]]:
@@ -1032,6 +1104,14 @@ class SaveScriptRequest(BaseModel):
     script: str
 
 
+class SavePromptRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    prompt: str = Field(..., min_length=1)
+    style: Literal["classic", "mantra"] = "classic"
+    mode: Literal["auto", "freeform", "brief"] = "auto"
+    max_tokens: int = Field(default=3072, ge=256, le=8192)
+
+
 class PickFolderRequest(BaseModel):
     initial_dir: str | None = None
 
@@ -1091,6 +1171,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        SAVED_PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
         try:
             yield
         finally:
@@ -1122,6 +1203,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "female_voices": build_voices_payload(),
             "default_style": DEFAULT_SESSION_STYLE,
             "session_styles": SESSION_STYLES,
+            "saved_prompts": list_saved_prompts(),
             "briefs": list_files_sorted(BRIEFS_DIR, ".md"),
             "scripts": list_files_sorted(SCRIPTS_DIR, ".txt"),
         }
@@ -1184,6 +1266,74 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(req.content.rstrip() + "\n", encoding="utf-8")
         return {"saved": True, "style": req.style, "variant": req.variant, "path": str(path)}
+
+    @application.get("/api/prompts")
+    def api_list_prompts() -> dict[str, Any]:
+        return {"prompts": list_saved_prompts()}
+
+    @application.get("/api/prompts/{filename}")
+    def api_load_prompt(filename: str) -> dict[str, Any]:
+        if not filename.lower().endswith(".json"):
+            raise HTTPException(status_code=400, detail="Invalid prompt filename.")
+        path = resolve_safe_child(SAVED_PROMPTS_DIR, filename)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to read saved prompt: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=500, detail="Saved prompt file is malformed.")
+        return _normalize_saved_prompt_payload(path, raw)
+
+    @application.post("/api/prompts/save")
+    def api_save_prompt(req: SavePromptRequest) -> dict[str, Any]:
+        prompt_text = req.prompt.strip()
+        if not prompt_text:
+            raise HTTPException(status_code=400, detail="Prompt cannot be empty.")
+        display_name = req.name.strip()
+        stem = sanitize_prompt_stem(display_name)
+        SAVED_PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
+        target = (SAVED_PROMPTS_DIR / f"{stem}.json").resolve()
+        root = SAVED_PROMPTS_DIR.resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid prompt name.") from exc
+
+        updated_at = datetime.now().isoformat(timespec="seconds")
+        payload = {
+            "name": display_name,
+            "prompt": req.prompt.rstrip() + "\n",
+            "style": req.style,
+            "mode": req.mode,
+            "max_tokens": req.max_tokens,
+            "updated_at": updated_at,
+        }
+        tmp_path = target.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp_path.replace(target)
+        return {
+            "saved": True,
+            "filename": target.name,
+            "stem": target.stem,
+            "name": display_name,
+            "style": req.style,
+            "mode": req.mode,
+            "max_tokens": req.max_tokens,
+            "updated_at": updated_at,
+            "prompts": list_saved_prompts(),
+        }
+
+    @application.delete("/api/prompts/{filename}")
+    def api_delete_prompt(filename: str) -> dict[str, Any]:
+        if not filename.lower().endswith(".json"):
+            raise HTTPException(status_code=400, detail="Invalid prompt filename.")
+        path = resolve_safe_child(SAVED_PROMPTS_DIR, filename)
+        path.unlink()
+        return {
+            "deleted": True,
+            "filename": path.name,
+            "prompts": list_saved_prompts(),
+        }
 
     @application.get("/api/briefs/{filename}")
     def api_load_brief(filename: str) -> dict[str, Any]:

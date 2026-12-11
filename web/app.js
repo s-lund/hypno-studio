@@ -16,6 +16,12 @@
     systemPromptStyle: "classic",
     systemPromptVariant: "full",
     systemPromptDrafts: {},
+    savedPrompts: [],
+    loadedPromptFilename: null,
+    loadedPromptSnapshot: null,
+    lastAutoFilledOutputStem: null,
+    deleteConfirmArmed: false,
+    deleteConfirmTimer: null,
     activeJobId: null,
     activeEventSource: null,
     lastOutputPath: null,
@@ -45,6 +51,12 @@
     progressFill: document.getElementById("progress-fill"),
 
     styleGrid: document.getElementById("style-grid"),
+    promptDirty: document.getElementById("prompt-dirty"),
+    savedPromptSelect: document.getElementById("saved-prompt-select"),
+    deletePromptBtn: document.getElementById("delete-prompt-btn"),
+    promptNameInput: document.getElementById("prompt-name-input"),
+    savePromptBtn: document.getElementById("save-prompt-btn"),
+    saveNextPromptBtn: document.getElementById("save-next-prompt-btn"),
     briefSelect: document.getElementById("brief-select"),
     promptMode: document.getElementById("prompt-mode"),
     promptInput: document.getElementById("prompt-input"),
@@ -432,6 +444,137 @@
     }
   }
 
+  function resetDeletePromptConfirm() {
+    state.deleteConfirmArmed = false;
+    if (state.deleteConfirmTimer) {
+      clearTimeout(state.deleteConfirmTimer);
+      state.deleteConfirmTimer = null;
+    }
+    els.deletePromptBtn.textContent = "Delete";
+    els.deletePromptBtn.classList.remove("btn-danger");
+    els.deletePromptBtn.classList.add("btn-ghost");
+  }
+
+  function updateDeletePromptBtnState() {
+    const hasSelected = Boolean(els.savedPromptSelect.value);
+    els.deletePromptBtn.disabled = !hasSelected;
+    if (!hasSelected) {
+      resetDeletePromptConfirm();
+    }
+  }
+
+  function populateSavedPrompts(prompts = state.savedPrompts) {
+    state.savedPrompts = Array.isArray(prompts) ? prompts : [];
+    const targetVal = state.loadedPromptFilename || els.savedPromptSelect.value;
+    const count = state.savedPrompts.length;
+    const placeholder = count > 0 ? `Saved prompts (${count})…` : "Saved prompts…";
+    els.savedPromptSelect.innerHTML = `<option value="">${escapeHtml(placeholder)}</option>`;
+    state.savedPrompts.forEach((item) => {
+      const opt = document.createElement("option");
+      opt.value = item.filename;
+      const styleTag = item.style === "mantra" ? "Mantra" : "Classic";
+      opt.textContent = `${item.name} · ${styleTag}`;
+      els.savedPromptSelect.appendChild(opt);
+    });
+    if (targetVal && state.savedPrompts.some((i) => i.filename === targetVal)) {
+      els.savedPromptSelect.value = targetVal;
+      state.loadedPromptFilename = targetVal;
+    } else if (state.loadedPromptFilename && !state.savedPrompts.some((i) => i.filename === state.loadedPromptFilename)) {
+      state.loadedPromptFilename = null;
+      state.loadedPromptSnapshot = null;
+    }
+    updateDeletePromptBtnState();
+    updatePromptDirty();
+  }
+
+  function getCurrentPromptState() {
+    return {
+      prompt: (els.promptInput.value || "").replace(/\r\n/g, "\n").trimEnd(),
+      style: state.selectedStyle,
+      mode: els.promptMode.value,
+      max_tokens: parseInt(els.maxTokens.value, 10) || 3072,
+    };
+  }
+
+  function updatePromptDirty() {
+    const snap = state.loadedPromptSnapshot;
+    if (!snap) {
+      els.promptDirty.classList.add("hidden");
+      return;
+    }
+    const cur = getCurrentPromptState();
+    const dirty =
+      cur.prompt !== snap.prompt ||
+      cur.style !== snap.style ||
+      cur.mode !== snap.mode ||
+      cur.max_tokens !== snap.max_tokens;
+    els.promptDirty.classList.toggle("hidden", !dirty);
+  }
+
+  function maybeAutoFillOutputFilename(stem) {
+    if (!stem) return;
+    const current = els.outputFilename.value.trim();
+    if (!current || current === "session" || current === state.lastAutoFilledOutputStem) {
+      els.outputFilename.value = stem;
+      state.lastAutoFilledOutputStem = stem;
+    }
+  }
+
+  function suggestNextPromptName(rawName) {
+    const existing = new Set();
+    state.savedPrompts.forEach((p) => {
+      if (p.name) existing.add(p.name.trim().toLowerCase());
+      if (p.stem) existing.add(p.stem.trim().toLowerCase());
+    });
+    const base = (rawName || "").trim();
+    if (!base) {
+      let n = 1;
+      while (existing.has(`prompt_${n}`)) n += 1;
+      return `prompt_${n}`;
+    }
+
+    const trailingNum = base.match(/^(.*?)(\d+)$/);
+    if (trailingNum) {
+      const prefix = trailingNum[1];
+      const numStr = trailingNum[2];
+      const width = numStr.length;
+      let nextNum = parseInt(numStr, 10) + 1;
+      let candidate = `${prefix}${String(nextNum).padStart(width, "0")}`;
+      while (existing.has(candidate.trim().toLowerCase())) {
+        nextNum += 1;
+        candidate = `${prefix}${String(nextNum).padStart(width, "0")}`;
+      }
+      return candidate;
+    }
+
+    let n = 2;
+    let candidate = `${base}_${n}`;
+    while (existing.has(candidate.trim().toLowerCase())) {
+      n += 1;
+      candidate = `${base}_${n}`;
+    }
+    return candidate;
+  }
+
+  async function selectSessionStyle(styleId) {
+    if (!styleId || state.selectedStyle === styleId) return;
+    stashCurrentSysPromptDraft();
+    state.selectedStyle = styleId;
+    try {
+      window.localStorage.setItem(STYLE_STORAGE_KEY, styleId);
+    } catch (_) {
+      // Ignore storage restrictions
+    }
+    renderStyleCards();
+    updateStyleBadgeAndPlaceholder();
+    updatePromptDirty();
+    try {
+      await loadSystemPrompt(state.selectedStyle, els.sysPromptVariant.value);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
   function showLintBanner(lintData) {
     if (!lintData) {
       els.lintBanner.classList.add("hidden");
@@ -507,21 +650,7 @@
       `;
 
       const selectThisStyle = async () => {
-        if (state.selectedStyle === s.id) return;
-        stashCurrentSysPromptDraft();
-        state.selectedStyle = s.id;
-        try {
-          window.localStorage.setItem(STYLE_STORAGE_KEY, s.id);
-        } catch (_) {
-          // Ignore storage restrictions
-        }
-        renderStyleCards();
-        updateStyleBadgeAndPlaceholder();
-        try {
-          await loadSystemPrompt(state.selectedStyle, els.sysPromptVariant.value);
-        } catch (err) {
-          showToast(err.message, "error");
-        }
+        await selectSessionStyle(s.id);
       };
 
       card.addEventListener("click", selectThisStyle);
@@ -561,6 +690,7 @@
     try {
       const status = await apiFetch("/api/status");
       updateVramAndLlm(status.vram, status.llm_running);
+      populateSavedPrompts(status.saved_prompts || []);
       populateSelect(els.briefSelect, status.briefs || [], "Load brief…");
       populateSelect(els.scriptSelect, status.scripts || [], "Load script…");
       if (status.default_voice) {
@@ -697,15 +827,147 @@
     }
   });
 
+  async function saveCurrentPrompt({ asNext = false } = {}) {
+    const prompt = els.promptInput.value;
+    if (!prompt.trim()) {
+      showToast("Enter a prompt before saving.", "error");
+      els.promptInput.focus();
+      return;
+    }
+    let name = els.promptNameInput.value.trim();
+    if (asNext) {
+      name = suggestNextPromptName(name);
+      els.promptNameInput.value = name;
+    } else if (!name) {
+      showToast("Enter a prompt name first.", "error");
+      els.promptNameInput.focus();
+      return;
+    }
+
+    try {
+      const maxTokens = parseInt(els.maxTokens.value, 10) || 3072;
+      const res = await apiFetch("/api/prompts/save", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          prompt,
+          style: state.selectedStyle,
+          mode: els.promptMode.value,
+          max_tokens: maxTokens,
+        }),
+      });
+      state.loadedPromptFilename = res.filename;
+      state.loadedPromptSnapshot = {
+        prompt: prompt.replace(/\r\n/g, "\n").trimEnd(),
+        style: res.style || state.selectedStyle,
+        mode: res.mode || els.promptMode.value,
+        max_tokens: res.max_tokens || maxTokens,
+      };
+      els.promptNameInput.value = res.name || name;
+      populateSavedPrompts(res.prompts || []);
+      els.savedPromptSelect.value = res.filename;
+      updateDeletePromptBtnState();
+      updatePromptDirty();
+      maybeAutoFillOutputFilename(res.stem);
+      showToast(asNext ? `Saved next step "${res.name}" locally.` : `Saved prompt "${res.name}" locally.`);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  els.savedPromptSelect.addEventListener("change", async () => {
+    resetDeletePromptConfirm();
+    const filename = els.savedPromptSelect.value;
+    updateDeletePromptBtnState();
+    if (!filename) {
+      state.loadedPromptFilename = null;
+      state.loadedPromptSnapshot = null;
+      updatePromptDirty();
+      return;
+    }
+    try {
+      const data = await apiFetch(`/api/prompts/${encodeURIComponent(filename)}`);
+      els.promptInput.value = data.prompt || "";
+      els.promptNameInput.value = data.name || data.stem || "";
+      if (data.mode && [...els.promptMode.options].some((o) => o.value === data.mode)) {
+        els.promptMode.value = data.mode;
+      }
+      if (data.max_tokens && [...els.maxTokens.options].some((o) => o.value === String(data.max_tokens))) {
+        els.maxTokens.value = String(data.max_tokens);
+      }
+      if (data.style && state.styles.some((s) => s.id === data.style)) {
+        await selectSessionStyle(data.style);
+      }
+      state.loadedPromptFilename = data.filename;
+      state.loadedPromptSnapshot = {
+        prompt: (data.prompt || "").replace(/\r\n/g, "\n").trimEnd(),
+        style: data.style || state.selectedStyle,
+        mode: els.promptMode.value,
+        max_tokens: parseInt(els.maxTokens.value, 10) || 3072,
+      };
+      maybeAutoFillOutputFilename(data.stem);
+      updatePromptDirty();
+      showToast(`Loaded prompt "${data.name || data.stem}".`);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  els.savePromptBtn.addEventListener("click", () => saveCurrentPrompt({ asNext: false }));
+  els.saveNextPromptBtn.addEventListener("click", () => saveCurrentPrompt({ asNext: true }));
+
+  els.promptNameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveCurrentPrompt({ asNext: false });
+    }
+  });
+
+  els.deletePromptBtn.addEventListener("click", async () => {
+    const filename = els.savedPromptSelect.value;
+    if (!filename) return;
+    if (!state.deleteConfirmArmed) {
+      state.deleteConfirmArmed = true;
+      els.deletePromptBtn.textContent = "Confirm?";
+      els.deletePromptBtn.classList.remove("btn-ghost");
+      els.deletePromptBtn.classList.add("btn-danger");
+      state.deleteConfirmTimer = setTimeout(() => resetDeletePromptConfirm(), 4000);
+      return;
+    }
+
+    const currentMeta = state.savedPrompts.find((p) => p.filename === filename);
+    resetDeletePromptConfirm();
+    try {
+      const res = await apiFetch(`/api/prompts/${encodeURIComponent(filename)}`, { method: "DELETE" });
+      state.loadedPromptFilename = null;
+      state.loadedPromptSnapshot = null;
+      els.savedPromptSelect.value = "";
+      populateSavedPrompts(res.prompts || []);
+      showToast(`Deleted saved prompt "${currentMeta ? currentMeta.name : filename}".`);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  els.promptInput.addEventListener("input", updatePromptDirty);
+  els.promptMode.addEventListener("change", updatePromptDirty);
+  els.maxTokens.addEventListener("change", updatePromptDirty);
+
   els.briefSelect.addEventListener("change", async () => {
     const filename = els.briefSelect.value;
     if (!filename) return;
     try {
       const data = await apiFetch(`/api/briefs/${encodeURIComponent(filename)}`);
       els.promptInput.value = data.content;
-      if (!els.outputFilename.value.trim() || els.outputFilename.value.trim() === "session") {
-        els.outputFilename.value = data.stem;
+      if (!els.promptNameInput.value.trim()) {
+        els.promptNameInput.value = data.stem;
       }
+      state.loadedPromptFilename = null;
+      state.loadedPromptSnapshot = null;
+      els.savedPromptSelect.value = "";
+      updateDeletePromptBtnState();
+      updatePromptDirty();
+      maybeAutoFillOutputFilename(data.stem);
       showToast(`Loaded brief ${data.filename}`);
     } catch (err) {
       showToast(err.message, "error");
