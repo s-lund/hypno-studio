@@ -1,0 +1,429 @@
+"""Unit and API integration tests for app.py (Hypno Studio)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import app as app_mod  # noqa: E402
+import generate as gen_mod  # noqa: E402
+import lint as lint_mod  # noqa: E402
+
+
+def parse_sse_events(raw_text: str) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    cur_event = None
+    for line in raw_text.splitlines():
+        if line.startswith("event: "):
+            cur_event = line[len("event: ") :].strip()
+        elif line.startswith("data: ") and cur_event is not None:
+            events.append((cur_event, json.loads(line[len("data: ") :])))
+            cur_event = None
+    return events
+
+
+class TestHelpers(unittest.TestCase):
+    def test_sanitize_mp3_filename(self) -> None:
+        self.assertEqual(app_mod.sanitize_mp3_filename("evening_calm"), "evening_calm.mp3")
+        self.assertEqual(app_mod.sanitize_mp3_filename("evening_calm.mp3"), "evening_calm.mp3")
+        self.assertEqual(app_mod.sanitize_mp3_filename("my:bad/name*?.mp3"), "my_bad_name_.mp3")
+        fallback = app_mod.sanitize_mp3_filename("   ")
+        self.assertTrue(fallback.startswith("session_") and fallback.endswith(".mp3"))
+
+    def test_try_parse_structured_brief(self) -> None:
+        freeform = "Write a calm 5-minute relaxation session about warm rain."
+        self.assertIsNone(app_mod.try_parse_structured_brief(freeform))
+
+        brief_text = (ROOT / "briefs" / "evening_calm.md").read_text(encoding="utf-8")
+        parsed = app_mod.try_parse_structured_brief(brief_text)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertGreaterEqual(len(parsed.sections), 3)
+
+        mantra_brief_text = (ROOT / "briefs" / "daily_mantras.md").read_text(encoding="utf-8")
+        parsed_mantra = app_mod.try_parse_structured_brief(mantra_brief_text)
+        self.assertIsNotNone(parsed_mantra)
+        assert parsed_mantra is not None
+        self.assertGreaterEqual(len(parsed_mantra.sections), 4)
+
+    def test_prompt_path_validation(self):
+        with self.assertRaises(ValueError):
+            gen_mod.resolve_prompt_path("unknown")
+
+class TestAppAPI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mgr = app_mod.PipelineManager(llm_port=18080)
+        self.fastapi_app = app_mod.create_app(self.mgr)
+        self.client = TestClient(self.fastapi_app)
+
+    def test_static_and_index_served(self) -> None:
+        r_idx = self.client.get("/")
+        self.assertEqual(r_idx.status_code, 200)
+        self.assertIn("Hypno Studio", r_idx.text)
+
+        r_css = self.client.get("/static/styles.css")
+        self.assertEqual(r_css.status_code, 200)
+
+        r_js = self.client.get("/static/app.js")
+        self.assertEqual(r_js.status_code, 200)
+
+    def test_status_only_exposes_female_voices(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(app_mod, "SETTINGS_PATH", Path(td) / "studio_settings.json"), \
+                 mock.patch.object(self.mgr, "get_vram", return_value={"used_mib": 2048, "total_mib": 24576, "free_mib": 22528}), \
+                 mock.patch.object(self.mgr, "is_llm_running", return_value=False):
+                resp = self.client.get("/api/status")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["default_voice"], "serena")
+        self.assertEqual(data["default_style"], "classic")
+        style_ids = [s["id"] for s in data["session_styles"]]
+        self.assertEqual(style_ids, ["classic", "mantra"])
+        voice_ids = {v["id"] for v in data["female_voices"]}
+        self.assertEqual(voice_ids, {"serena", "vivian", "sohee", "ono_anna"})
+        for male in ("aiden", "dylan", "eric", "ryan", "uncle_fu"):
+            self.assertNotIn(male, voice_ids)
+        for v in data["female_voices"]:
+            self.assertEqual(v["is_default"], v["id"] == "serena")
+            self.assertEqual(v["sample_url"], f"/api/voices/{v['id']}/sample")
+            self.assertIn("sample_ready", v)
+            self.assertNotIn("recommended default", v["description"].lower())
+
+    def test_set_and_persist_default_voice(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            settings_path = Path(td) / "studio_settings.json"
+            with mock.patch.object(app_mod, "SETTINGS_PATH", settings_path), \
+                 mock.patch.object(self.mgr, "get_vram", return_value=None), \
+                 mock.patch.object(self.mgr, "is_llm_running", return_value=False):
+                r_bad = self.client.put("/api/voices/default", json={"voice": "ryan"})
+                self.assertEqual(r_bad.status_code, 400)
+
+                r_set = self.client.put("/api/voices/default", json={"voice": "vivian"})
+                self.assertEqual(r_set.status_code, 200)
+                body = r_set.json()
+                self.assertEqual(body["default_voice"], "vivian")
+                defaults = [v["id"] for v in body["female_voices"] if v["is_default"]]
+                self.assertEqual(defaults, ["vivian"])
+
+                # Verify persisted to disk and visible on a fresh app instance
+                self.assertTrue(settings_path.is_file())
+                fresh_client = TestClient(app_mod.create_app(app_mod.PipelineManager(llm_port=18080)))
+                with mock.patch.object(fresh_client.app.state.manager, "get_vram", return_value=None), \
+                     mock.patch.object(fresh_client.app.state.manager, "is_llm_running", return_value=False):
+                    r_status = fresh_client.get("/api/status")
+                self.assertEqual(r_status.status_code, 200)
+                self.assertEqual(r_status.json()["default_voice"], "vivian")
+
+    def test_voice_sample_cached_and_on_demand_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            samples_dir = Path(td) / "voice_samples"
+            samples_dir.mkdir()
+            cached_mp3 = samples_dir / "serena.mp3"
+            cached_mp3.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00SERENA_SAMPLE")
+
+            run_calls: list[list[str]] = []
+
+            def fake_run(cmd, **kw):
+                run_calls.append(list(cmd))
+                out_idx = cmd.index("-o") + 1
+                out_path = Path(cmd[out_idx])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00GENERATED_SAMPLE")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(app_mod, "VOICE_SAMPLES_DIR", samples_dir), \
+                 mock.patch.object(self.mgr, "is_llm_running", return_value=True), \
+                 mock.patch.object(self.mgr, "stop_llama", return_value=None) as mock_stop, \
+                 mock.patch.object(app_mod.subprocess, "run", side_effect=fake_run):
+                # Invalid voice rejected
+                r_bad = self.client.get("/api/voices/ryan/sample")
+                self.assertEqual(r_bad.status_code, 400)
+
+                # Cached voice served immediately without running render.py
+                r_cached = self.client.get("/api/voices/serena/sample")
+                self.assertEqual(r_cached.status_code, 200)
+                self.assertEqual(r_cached.headers["content-type"], "audio/mpeg")
+                self.assertIn(b"SERENA_SAMPLE", r_cached.content)
+                self.assertEqual(len(run_calls), 0)
+
+                # Missing sample generated on-demand, cached, and stops LLM first
+                r_gen = self.client.get("/api/voices/ono_anna/sample")
+                self.assertEqual(r_gen.status_code, 200)
+                self.assertIn(b"GENERATED_SAMPLE", r_gen.content)
+                self.assertEqual(len(run_calls), 1)
+                self.assertIn("ono_anna", run_calls[0])
+                mock_stop.assert_called_once()
+                self.assertTrue((samples_dir / "ono_anna.mp3").is_file())
+
+                # Second request hits cache
+                r_gen2 = self.client.get("/api/voices/ono_anna/sample")
+                self.assertEqual(r_gen2.status_code, 200)
+                self.assertEqual(len(run_calls), 1)
+
+                # Active job blocks on-demand generation with 409
+                fake_job = app_mod.JobState(id="busy1", kind="render")
+                with mock.patch.object(self.mgr, "get_active_job", return_value=fake_job):
+                    r_busy = self.client.get("/api/voices/sohee/sample")
+                self.assertEqual(r_busy.status_code, 409)
+
+    def test_system_prompt_read_and_save(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_full = Path(td) / "system_prompt.txt"
+            tmp_compact = Path(td) / "system_prompt_compact.txt"
+            tmp_mantra_full = Path(td) / "system_prompt_mantra.txt"
+            tmp_mantra_compact = Path(td) / "system_prompt_mantra_compact.txt"
+            tmp_full.write_text("Full prompt v1\n", encoding="utf-8")
+            tmp_compact.write_text("Compact prompt v1\n", encoding="utf-8")
+            tmp_mantra_full.write_text("Mantra full v1\n", encoding="utf-8")
+            tmp_mantra_compact.write_text("Mantra compact v1\n", encoding="utf-8")
+
+            with mock.patch.dict(
+                app_mod.SYSTEM_PROMPT_FILES,
+                {
+                    "full": tmp_full,
+                    "compact": tmp_compact,
+                    "mantra_full": tmp_mantra_full,
+                    "mantra_compact": tmp_mantra_compact,
+                },
+                clear=True,
+            ):
+                r1 = self.client.get("/api/system-prompt?variant=full")
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["style"], "classic")
+                self.assertEqual(r1.json()["content"], "Full prompt v1\n")
+
+                r2 = self.client.put(
+                    "/api/system-prompt",
+                    json={"variant": "full", "content": "Edited full prompt"},
+                )
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(tmp_full.read_text(encoding="utf-8"), "Edited full prompt\n")
+
+                r3 = self.client.get("/api/system-prompt?variant=compact")
+                self.assertEqual(r3.json()["content"], "Compact prompt v1\n")
+
+                r4 = self.client.get("/api/system-prompt?style=mantra&variant=full")
+                self.assertEqual(r4.status_code, 200)
+                self.assertEqual(r4.json()["style"], "mantra")
+                self.assertEqual(r4.json()["content"], "Mantra full v1\n")
+
+                r5 = self.client.put(
+                    "/api/system-prompt",
+                    json={"style": "mantra", "variant": "compact", "content": "Edited mantra compact"},
+                )
+                self.assertEqual(r5.status_code, 200)
+                self.assertEqual(r5.json()["style"], "mantra")
+                self.assertEqual(tmp_mantra_compact.read_text(encoding="utf-8"), "Edited mantra compact\n")
+
+                r6 = self.client.get("/api/system-prompt?style=invalid&variant=full")
+                self.assertEqual(r6.status_code, 422)
+
+    def test_load_brief_and_path_traversal_blocked(self) -> None:
+        r_ok = self.client.get("/api/briefs/evening_calm.md")
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertIn("Evening Calm", r_ok.json()["content"])
+
+        r_bad = self.client.get("/api/briefs/..%5CREADME.md")
+        self.assertEqual(r_bad.status_code, 400)
+
+    def test_lint_endpoint_fixes_numbers_and_adds_tags(self) -> None:
+        resp = self.client.post(
+            "/api/lint",
+            json={"script": "Count down from 3 to 1 slowly.\n"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertIn("three", data["fixed_script"].lower())
+        self.assertIn("[style:", data["fixed_script"])
+        self.assertIn("[speed ", data["fixed_script"])
+        self.assertEqual(data["errors"], [])
+
+    def test_generate_freeform_streams_tokens_with_custom_system_prompt(self) -> None:
+        captured_sys_prompts: list[str] = []
+
+        def fake_stream(base_url, system_prompt, user_prompt, max_tokens, cancel_event, on_token, enable_thinking=False):
+            captured_sys_prompts.append(system_prompt)
+            chunks = ["# induction\n", "[style: Speak softly and slowly.]\n", "[speed 0.9]\n", "Take 1 calm breath.\n"]
+            for ch in chunks:
+                on_token(ch)
+            return "".join(chunks), len(chunks), 0.2
+
+        with mock.patch.object(self.mgr, "ensure_llama_running", return_value=None), \
+             mock.patch.object(self.mgr, "get_vram", return_value=None), \
+             mock.patch.object(app_mod, "stream_chat_completion", side_effect=fake_stream):
+            r_start = self.client.post(
+                "/api/generate",
+                json={
+                    "prompt": "Write a tiny relaxation test.",
+                    "system_prompt": "CUSTOM SYSTEM PROMPT FOR TEST",
+                    "mode": "auto",
+                    "auto_lint": True,
+                },
+            )
+            self.assertEqual(r_start.status_code, 200)
+            job_id = r_start.json()["job_id"]
+
+            r_sse = self.client.get(f"/api/jobs/{job_id}/events")
+            self.assertEqual(r_sse.status_code, 200)
+            events = parse_sse_events(r_sse.text)
+
+        self.assertEqual(captured_sys_prompts, ["CUSTOM SYSTEM PROMPT FOR TEST"])
+        token_events = [d["text"] for t, d in events if t == "token"]
+        self.assertGreaterEqual(len(token_events), 3)
+        done_events = [d for t, d in events if t == "done"]
+        self.assertEqual(len(done_events), 1)
+        result = done_events[0]["result"]
+        self.assertEqual(result["mode_used"], "freeform")
+        # Auto-lint should have converted "1" -> "one"
+        self.assertIn("one calm breath", result["script"].lower())
+
+    def test_render_rejects_male_voice(self) -> None:
+        resp = self.client.post(
+            "/api/render",
+            json={
+                "script": "[style: Speak softly.]\n[speed 0.9]\nBreathe in slowly.\n",
+                "output_dir": str(ROOT / "output"),
+                "filename": "test_out",
+                "voice": "ryan",
+            },
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Unsupported voice", resp.json()["detail"])
+
+    def test_render_stops_llm_passes_options_and_serves_mp3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "custom_out"
+            scripts_dir = Path(td) / "scripts"
+            scripts_dir.mkdir()
+            captured_cmd: list[str] = []
+
+            class FakeProc:
+                def __init__(self, cmd):
+                    captured_cmd.extend(cmd)
+                    out_idx = cmd.index("-o") + 1
+                    mp3_path = Path(cmd[out_idx])
+                    mp3_path.parent.mkdir(parents=True, exist_ok=True)
+                    # Minimal synthetic MP3 bytes for testing HTTP playback
+                    mp3_path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00FAKE_MP3_DATA")
+                    self.stdout = iter([
+                        "Script: my_calm.txt | 2 spoken line(s) | 0 cached, 2 to synthesize | time-stretch: ffmpeg-rubberband\n",
+                        "Loading TTS model Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice onto cuda:0...\n",
+                        "  [TTS 1] line 3: 1.20s (vivian, speed=0.9) \"Breathe in.\"\n",
+                        "  [TTS 2] line 4: 1.30s (vivian, speed=0.9) \"Breathe out.\"\n",
+                        "Applying light vocal reverb...\n",
+                        "Mixing binaural background bed (beat=6.0 Hz, level=-24.0 dB)...\n",
+                        "Normalizing to -16 LUFS and exporting ...\n",
+                    ])
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with mock.patch.object(app_mod, "SCRIPTS_DIR", scripts_dir), \
+                 mock.patch.object(self.mgr, "is_llm_running", return_value=True), \
+                 mock.patch.object(self.mgr, "stop_llama", return_value={"used_mib": 500, "total_mib": 24576, "free_mib": 24076}) as mock_stop, \
+                 mock.patch.object(self.mgr, "get_vram", return_value={"used_mib": 500, "total_mib": 24576, "free_mib": 24076}), \
+                 mock.patch.object(app_mod.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd)):
+
+                r_start = self.client.post(
+                    "/api/render",
+                    json={
+                        "script": "# test\n[style: Soft whisper.]\n[speed 0.9]\nBreathe in.\nBreathe out.\n",
+                        "output_dir": str(out_dir),
+                        "filename": "my_calm",
+                        "voice": "vivian",
+                        "auto_lint": True,
+                        "reverb": True,
+                        "bed": "binaural",
+                        "beat_hz": 5.5,
+                        "bed_db": -22.0,
+                        "line_gap": 0.7,
+                        "para_gap": 1.5,
+                    },
+                )
+                self.assertEqual(r_start.status_code, 200)
+                job_id = r_start.json()["job_id"]
+
+                r_sse = self.client.get(f"/api/jobs/{job_id}/events")
+                self.assertEqual(r_sse.status_code, 200)
+                events = parse_sse_events(r_sse.text)
+
+                mock_stop.assert_called_once()
+                done_events = [d for t, d in events if t == "done"]
+                self.assertEqual(len(done_events), 1)
+                result = done_events[0]["result"]
+                self.assertEqual(result["filename"], "my_calm.mp3")
+                self.assertEqual(Path(result["output_dir"]).resolve(), out_dir.resolve())
+                self.assertIn("--reverb", captured_cmd)
+                self.assertIn("vivian", captured_cmd)
+                self.assertIn("binaural", captured_cmd)
+
+                # Verify built-in audio player endpoint serves the rendered MP3
+                r_audio = self.client.get(result["audio_url"])
+                self.assertEqual(r_audio.status_code, 200)
+                self.assertEqual(r_audio.headers["content-type"], "audio/mpeg")
+                self.assertIn(b"FAKE_MP3_DATA", r_audio.content)
+
+    def test_render_uses_persisted_default_voice_when_omitted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            scripts_dir = Path(td) / "scripts"
+            scripts_dir.mkdir()
+            settings_path = Path(td) / "studio_settings.json"
+            captured_cmd: list[str] = []
+
+            class FakeProc:
+                def __init__(self, cmd):
+                    captured_cmd.extend(cmd)
+                    out_idx = cmd.index("-o") + 1
+                    mp3_path = Path(cmd[out_idx])
+                    mp3_path.parent.mkdir(parents=True, exist_ok=True)
+                    mp3_path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00DEFAULT_VOICE_MP3")
+                    self.stdout = iter(["Normalizing to -16 LUFS and exporting ...\n"])
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with mock.patch.object(app_mod, "SETTINGS_PATH", settings_path), \
+                 mock.patch.object(app_mod, "SCRIPTS_DIR", scripts_dir), \
+                 mock.patch.object(self.mgr, "is_llm_running", return_value=False), \
+                 mock.patch.object(self.mgr, "get_vram", return_value=None), \
+                 mock.patch.object(app_mod.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd)):
+                r_def = self.client.put("/api/voices/default", json={"voice": "sohee"})
+                self.assertEqual(r_def.status_code, 200)
+
+                r_start = self.client.post(
+                    "/api/render",
+                    json={
+                        "script": "[style: Soft.]\n[speed 0.9]\nBreathe in calmly.\n",
+                        "output_dir": str(out_dir),
+                        "filename": "default_test",
+                    },
+                )
+                self.assertEqual(r_start.status_code, 200)
+                job_id = r_start.json()["job_id"]
+                r_sse = self.client.get(f"/api/jobs/{job_id}/events")
+                events = parse_sse_events(r_sse.text)
+                done_events = [d for t, d in events if t == "done"]
+                self.assertEqual(len(done_events), 1)
+                self.assertEqual(done_events[0]["result"]["voice"], "sohee")
+                self.assertIn("sohee", captured_cmd)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

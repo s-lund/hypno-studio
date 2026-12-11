@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv-chatterbox/
+voices/
+venv/
+.pytest_cache/
+
+# Local binaries, models, downloads, caches, and rendered audio
+bin/
+models/
+downloads/
+cache/
+output/
+
+# All Studio content, including local overrides of built-in prompt names
+saved_prompts/
+saved_reviews/
+briefs/
+scripts/
+prompts/
+.studio-*/
+
+# Stray CLI output, prompt sidecars, preferences, reviews and backups
+*.json
+*.jsonl
+*.tmp
+*.bak
+*.zip
+*.txt
+*.md
+!/README.md
+!/ROADMAP.md
+!/chatterbox-overrides.txt
+!/defaults/system_prompt.txt
+!/defaults/system_prompt_compact.txt
+!/defaults/system_prompt_mantra.txt
+!/defaults/system_prompt_mantra_compact.txt
+!/defaults/system_prompt_identity.txt
+!/defaults/system_prompt_identity_compact.txt
+!/examples/morning_pause.md
+!/examples/daily_focus.md
+!/examples/voice_check.txt
+
+# Audio / media outputs anywhere in the repository
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.m4a
+*.opus
+*.aac
+*.aif
+*.aiff
+*.mp4
+*.webm
+*.wma
+*.pcm
+*.wave
+*.weba
+*.oga
+*.m4b
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
