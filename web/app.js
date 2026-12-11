@@ -61,6 +61,7 @@
     promptMode: document.getElementById("prompt-mode"),
     promptInput: document.getElementById("prompt-input"),
     genAutoLint: document.getElementById("gen-auto-lint"),
+    genNoIntroOutro: document.getElementById("gen-no-intro-outro"),
     maxTokens: document.getElementById("max-tokens"),
     generateBtn: document.getElementById("generate-btn"),
 
@@ -472,8 +473,10 @@
     state.savedPrompts.forEach((item) => {
       const opt = document.createElement("option");
       opt.value = item.filename;
-      const styleTag = item.style === "mantra" ? "Mantra" : "Classic";
-      opt.textContent = `${item.name} · ${styleTag}`;
+      const styleMap = { classic: "Classic", mantra: "Mantra", identity: "Identity" };
+      const styleTag = styleMap[item.style] || "Classic";
+      const chainTag = item.no_intro_outro ? " · Chain" : "";
+      opt.textContent = `${item.name} · ${styleTag}${chainTag}`;
       els.savedPromptSelect.appendChild(opt);
     });
     if (targetVal && state.savedPrompts.some((i) => i.filename === targetVal)) {
@@ -487,12 +490,21 @@
     updatePromptDirty();
   }
 
+  function maxTokensToLength(maxTokens) {
+    if (maxTokens <= 2048) return "short";
+    if (maxTokens <= 3840) return "standard";
+    return "long";
+  }
+
   function getCurrentPromptState() {
+    const maxTokens = parseInt(els.maxTokens.value, 10) || 3072;
     return {
       prompt: (els.promptInput.value || "").replace(/\r\n/g, "\n").trimEnd(),
       style: state.selectedStyle,
       mode: els.promptMode.value,
-      max_tokens: parseInt(els.maxTokens.value, 10) || 3072,
+      max_tokens: maxTokens,
+      length: maxTokensToLength(maxTokens),
+      no_intro_outro: Boolean(els.genNoIntroOutro && els.genNoIntroOutro.checked),
     };
   }
 
@@ -507,7 +519,8 @@
       cur.prompt !== snap.prompt ||
       cur.style !== snap.style ||
       cur.mode !== snap.mode ||
-      cur.max_tokens !== snap.max_tokens;
+      cur.max_tokens !== snap.max_tokens ||
+      cur.no_intro_outro !== Boolean(snap.no_intro_outro);
     els.promptDirty.classList.toggle("hidden", !dirty);
   }
 
@@ -620,7 +633,12 @@
 
   function updateStyleBadgeAndPlaceholder() {
     const meta = getStyleMeta(state.selectedStyle);
-    const label = meta ? meta.name : (state.selectedStyle === "mantra" ? "Mantra & Affirmations" : "Classic Trance");
+    const fallbackNames = {
+      classic: "Classic Trance",
+      mantra: "Mantra & Affirmations",
+      identity: "Identity Imprint",
+    };
+    const label = meta ? meta.name : (fallbackNames[state.selectedStyle] || "Classic Trance");
     els.sysPromptStyleBadge.textContent = label;
     if (meta && meta.placeholder) {
       els.promptInput.placeholder = meta.placeholder;
@@ -846,6 +864,8 @@
 
     try {
       const maxTokens = parseInt(els.maxTokens.value, 10) || 3072;
+      const length = maxTokensToLength(maxTokens);
+      const noIntroOutro = Boolean(els.genNoIntroOutro && els.genNoIntroOutro.checked);
       const res = await apiFetch("/api/prompts/save", {
         method: "POST",
         body: JSON.stringify({
@@ -854,6 +874,8 @@
           style: state.selectedStyle,
           mode: els.promptMode.value,
           max_tokens: maxTokens,
+          length,
+          no_intro_outro: noIntroOutro,
         }),
       });
       state.loadedPromptFilename = res.filename;
@@ -862,6 +884,7 @@
         style: res.style || state.selectedStyle,
         mode: res.mode || els.promptMode.value,
         max_tokens: res.max_tokens || maxTokens,
+        no_intro_outro: Boolean(res.no_intro_outro),
       };
       els.promptNameInput.value = res.name || name;
       populateSavedPrompts(res.prompts || []);
@@ -894,6 +917,12 @@
       }
       if (data.max_tokens && [...els.maxTokens.options].some((o) => o.value === String(data.max_tokens))) {
         els.maxTokens.value = String(data.max_tokens);
+      } else if (data.length) {
+        const lengthMap = { short: "1536", standard: "3072", long: "5120" };
+        if (lengthMap[data.length]) els.maxTokens.value = lengthMap[data.length];
+      }
+      if (els.genNoIntroOutro) {
+        els.genNoIntroOutro.checked = Boolean(data.no_intro_outro);
       }
       if (data.style && state.styles.some((s) => s.id === data.style)) {
         await selectSessionStyle(data.style);
@@ -904,6 +933,7 @@
         style: data.style || state.selectedStyle,
         mode: els.promptMode.value,
         max_tokens: parseInt(els.maxTokens.value, 10) || 3072,
+        no_intro_outro: Boolean(data.no_intro_outro),
       };
       maybeAutoFillOutputFilename(data.stem);
       updatePromptDirty();
@@ -952,6 +982,9 @@
   els.promptInput.addEventListener("input", updatePromptDirty);
   els.promptMode.addEventListener("change", updatePromptDirty);
   els.maxTokens.addEventListener("change", updatePromptDirty);
+  if (els.genNoIntroOutro) {
+    els.genNoIntroOutro.addEventListener("change", updatePromptDirty);
+  }
 
   els.briefSelect.addEventListener("change", async () => {
     const filename = els.briefSelect.value;
@@ -1097,13 +1130,17 @@
     showActivity("Starting script generation…", null, "running");
 
     try {
+      const maxTokens = parseInt(els.maxTokens.value, 10) || 3072;
       const { job_id } = await apiFetch("/api/generate", {
         method: "POST",
         body: JSON.stringify({
           prompt,
           system_prompt: systemPrompt,
+          style: state.selectedStyle,
           mode: els.promptMode.value,
-          max_tokens: parseInt(els.maxTokens.value, 10) || 3072,
+          max_tokens: maxTokens,
+          length: maxTokensToLength(maxTokens),
+          no_intro_outro: Boolean(els.genNoIntroOutro && els.genNoIntroOutro.checked),
           auto_lint: els.genAutoLint.checked,
         }),
       });

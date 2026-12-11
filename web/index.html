@@ -110,12 +110,16 @@
               <input id="gen-auto-lint" type="checkbox" checked />
               <span>Auto-lint result</span>
             </label>
-            <label class="inline-field" title="Token limit for freeform prompts">
+            <label class="checkbox-label" title="Omit opening intro/framing/induction and closing outro/emergence so multiple files can be chained seamlessly">
+              <input id="gen-no-intro-outro" type="checkbox" />
+              <span>No intro &amp; outro (chainable)</span>
+            </label>
+            <label class="inline-field" title="Target duration and word count for generated scripts">
               <span>Length</span>
               <select id="max-tokens" class="select select-xs">
-                <option value="1536">Short</option>
-                <option value="3072" selected>Standard</option>
-                <option value="5120">Long</option>
+                <option value="1536">Short (~2–3 min)</option>
+                <option value="3072" selected>Standard (~5–6 min)</option>
+                <option value="5120">Long (~10–12 min)</option>
               </select>
             </label>
           </div>
@@ -198,7 +202,7 @@
             <code>[style: Speak gently at an even pace.]</code><span>Voice delivery instruction</span>
             <code>[pause 3]</code><span>Insert silence (0.5 – 10 sec)</span>
             <code>[speed 0.85]</code><span>Pitch-preserving tempo (0.6 – 1.0)</span>
-            <code># induction / # framing</code><span>Section comment (not spoken)</span>
+            <code># induction / # framing / # identity imprint</code><span>Section comment (not spoken)</span>
           </div>
         </details>
       </section>

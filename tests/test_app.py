@@ -61,6 +61,53 @@ class TestHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             gen_mod.resolve_prompt_path("unknown")
 
+    def test_length_presets_brief_scaling_and_no_intro_outro(self) -> None:
+        self.assertEqual(gen_mod.resolve_length_preset(max_tokens=1536)[0], "short")
+        self.assertEqual(gen_mod.resolve_length_preset(max_tokens=3072)[0], "standard")
+        self.assertEqual(gen_mod.resolve_length_preset(max_tokens=5120)[0], "long")
+        self.assertEqual(gen_mod.resolve_length_preset(length="long", max_tokens=1536)[0], "long")
+
+        short_prompt = gen_mod.build_freeform_user_prompt(
+            "Make me calm.", style="identity", length_key="short", no_intro_outro=True
+        )
+        self.assertIn("SHORT", short_prompt)
+        self.assertIn("240 spoken words", short_prompt)
+        self.assertIn("Seamless chain mode", short_prompt)
+
+        std_prompt = gen_mod.build_freeform_user_prompt(
+            "Make me calm.", style="classic", length_key="standard", no_intro_outro=False
+        )
+        self.assertIn("STANDARD", std_prompt)
+        self.assertIn("550 spoken words", std_prompt)
+        self.assertNotIn("Seamless chain mode", std_prompt)
+
+        brief = gen_mod.parse_brief(ROOT / "briefs" / "evening_calm.md")
+        base_total = sum(s.target_words for s in brief.sections)
+
+        short_brief = gen_mod.apply_brief_options(brief, length_key="short", no_intro_outro=False)
+        self.assertLess(sum(s.target_words for s in short_brief.sections), base_total)
+
+        long_brief = gen_mod.apply_brief_options(brief, length_key="long", no_intro_outro=False)
+        self.assertGreater(sum(s.target_words for s in long_brief.sections), base_total * 1.5)
+
+        chained_brief = gen_mod.apply_brief_options(brief, length_key="standard", no_intro_outro=True)
+        chained_names = [s.name.lower() for s in chained_brief.sections]
+        self.assertNotIn("induction", chained_names)
+        self.assertNotIn("emergence", chained_names)
+        self.assertIn("core suggestions", chained_names)
+
+        for style in ("classic", "mantra", "identity"):
+            fb_full = gen_mod.build_fallback_long_brief("Quiet my mind.", style=style, no_intro_outro=False)
+            self.assertEqual(len(fb_full.sections), 5)
+            self.assertGreaterEqual(sum(s.target_words for s in fb_full.sections), 1000)
+
+            fb_chain = gen_mod.build_fallback_long_brief("Quiet my mind.", style=style, no_intro_outro=True)
+            self.assertEqual(len(fb_chain.sections), 4)
+            self.assertGreaterEqual(sum(s.target_words for s in fb_chain.sections), 1000)
+            for sec in fb_chain.sections:
+                self.assertFalse(gen_mod.is_intro_or_outro_section(sec.name))
+
+
 class TestAppAPI(unittest.TestCase):
     def setUp(self) -> None:
         self.mgr = app_mod.PipelineManager(llm_port=18080)
@@ -89,7 +136,7 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(data["default_voice"], "serena")
         self.assertEqual(data["default_style"], "classic")
         style_ids = [s["id"] for s in data["session_styles"]]
-        self.assertEqual(style_ids, ["classic", "mantra"])
+        self.assertEqual(style_ids, ["classic", "mantra", "identity"])
         voice_ids = {v["id"] for v in data["female_voices"]}
         self.assertEqual(voice_ids, {"serena", "vivian", "sohee", "ono_anna"})
         for male in ("aiden", "dylan", "eric", "ryan", "uncle_fu"):
@@ -183,10 +230,14 @@ class TestAppAPI(unittest.TestCase):
             tmp_compact = Path(td) / "system_prompt_compact.txt"
             tmp_mantra_full = Path(td) / "system_prompt_mantra.txt"
             tmp_mantra_compact = Path(td) / "system_prompt_mantra_compact.txt"
+            tmp_identity_full = Path(td) / "system_prompt_identity.txt"
+            tmp_identity_compact = Path(td) / "system_prompt_identity_compact.txt"
             tmp_full.write_text("Full prompt v1\n", encoding="utf-8")
             tmp_compact.write_text("Compact prompt v1\n", encoding="utf-8")
             tmp_mantra_full.write_text("Mantra full v1\n", encoding="utf-8")
             tmp_mantra_compact.write_text("Mantra compact v1\n", encoding="utf-8")
+            tmp_identity_full.write_text("Identity full v1\n", encoding="utf-8")
+            tmp_identity_compact.write_text("Identity compact v1\n", encoding="utf-8")
 
             with mock.patch.dict(
                 app_mod.SYSTEM_PROMPT_FILES,
@@ -195,6 +246,8 @@ class TestAppAPI(unittest.TestCase):
                     "compact": tmp_compact,
                     "mantra_full": tmp_mantra_full,
                     "mantra_compact": tmp_mantra_compact,
+                    "identity_full": tmp_identity_full,
+                    "identity_compact": tmp_identity_compact,
                 },
                 clear=True,
             ):
@@ -225,6 +278,11 @@ class TestAppAPI(unittest.TestCase):
                 self.assertEqual(r5.status_code, 200)
                 self.assertEqual(r5.json()["style"], "mantra")
                 self.assertEqual(tmp_mantra_compact.read_text(encoding="utf-8"), "Edited mantra compact\n")
+
+                r_id = self.client.get("/api/system-prompt?style=identity&variant=full")
+                self.assertEqual(r_id.status_code, 200)
+                self.assertEqual(r_id.json()["style"], "identity")
+                self.assertEqual(r_id.json()["content"], "Identity full v1\n")
 
                 r6 = self.client.get("/api/system-prompt?style=invalid&variant=full")
                 self.assertEqual(r6.status_code, 422)
@@ -265,19 +323,22 @@ class TestAppAPI(unittest.TestCase):
                 self.assertEqual(body1["filename"], "calm_series_1.json")
                 self.assertEqual(len(body1["prompts"]), 1)
 
-                # Save step 2 (mantra progression)
+                # Save step 2 (identity chainable progression)
                 r_save2 = self.client.post(
                     "/api/prompts/save",
                     json={
                         "name": "calm_series_2",
-                        "prompt": "Progress the previous breathing anchor with three short mantras.",
-                        "style": "mantra",
+                        "prompt": "Describe me as patient and curious.",
+                        "style": "identity",
                         "mode": "auto",
                         "max_tokens": 5120,
+                        "no_intro_outro": True,
                     },
                 )
                 self.assertEqual(r_save2.status_code, 200)
                 self.assertEqual(r_save2.json()["filename"], "calm_series_2.json")
+                self.assertEqual(r_save2.json()["length"], "long")
+                self.assertTrue(r_save2.json()["no_intro_outro"])
 
                 # Status exposes metadata only (not prompt text)
                 r_status = self.client.get("/api/status")
@@ -292,10 +353,12 @@ class TestAppAPI(unittest.TestCase):
                 self.assertEqual(r_load.status_code, 200)
                 loaded = r_load.json()
                 self.assertEqual(loaded["name"], "calm_series_2")
-                self.assertEqual(loaded["style"], "mantra")
+                self.assertEqual(loaded["style"], "identity")
                 self.assertEqual(loaded["mode"], "auto")
                 self.assertEqual(loaded["max_tokens"], 5120)
-                self.assertIn("three short mantras", loaded["prompt"])
+                self.assertEqual(loaded["length"], "long")
+                self.assertTrue(loaded["no_intro_outro"])
+                self.assertIn("patient and curious", loaded["prompt"])
 
                 # Overwrite existing prompt
                 r_upd = self.client.post(
@@ -410,6 +473,84 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(result["mode_used"], "freeform")
         # Auto-lint should have converted "1" -> "one"
         self.assertIn("one calm breath", result["script"].lower())
+
+    def test_generate_short_and_long_chain_mode_routing(self) -> None:
+        captured_calls: list[dict] = []
+
+        def fake_stream(base_url, system_prompt, user_prompt, max_tokens, cancel_event, on_token, enable_thinking=False):
+            captured_calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt, "max_tokens": max_tokens})
+            if "structured hypnosis session planner" in system_prompt:
+                plan = (
+                    "# Session Brief: Chain Identity\n\n"
+                    "## Sections\n\n"
+                    "### identity wave one\n"
+                    "- Target words: 280\n"
+                    "- Instructions: First wave.\n\n"
+                    "### identity wave two\n"
+                    "- Target words: 290\n"
+                    "- Instructions: Second wave.\n\n"
+                    "### identity wave three\n"
+                    "- Target words: 290\n"
+                    "- Instructions: Third wave.\n\n"
+                    "### closing\n"
+                    "- Target words: 150\n"
+                    "- Instructions: Accidental closing to test filtering.\n"
+                )
+                return plan, 1, 0.1
+            sec_text = "[style: Clear, friendly voice with a relaxed pace.]\n[speed 0.85]\nYou are calm and focused.\n[pause 1.5]\n"
+            on_token(sec_text)
+            return sec_text, 1, 0.1
+
+        with mock.patch.object(self.mgr, "ensure_llama_running", return_value=None), \
+             mock.patch.object(self.mgr, "get_vram", return_value=None), \
+             mock.patch.object(app_mod, "stream_chat_completion", side_effect=fake_stream):
+            # 1) Short freeform with no_intro_outro
+            r_short = self.client.post(
+                "/api/generate",
+                json={
+                    "prompt": "Define me as calm and open.",
+                    "system_prompt": "IDENTITY SYSTEM PROMPT",
+                    "style": "identity",
+                    "mode": "auto",
+                    "max_tokens": 1536,
+                    "no_intro_outro": True,
+                    "auto_lint": True,
+                },
+            )
+            self.assertEqual(r_short.status_code, 200)
+            short_events = parse_sse_events(self.client.get(f"/api/jobs/{r_short.json()['job_id']}/events").text)
+            short_done = [d for t, d in short_events if t == "done"][0]["result"]
+            self.assertEqual(short_done["length_used"], "short")
+            self.assertTrue(short_done["no_intro_outro"])
+            self.assertEqual(len(captured_calls), 1)
+            self.assertIn("240 spoken words", captured_calls[0]["user_prompt"])
+            self.assertIn("Seamless chain mode", captured_calls[0]["user_prompt"])
+
+            # 2) Long freeform with no_intro_outro: triggers planner + filtered core sections
+            captured_calls.clear()
+            r_long = self.client.post(
+                "/api/generate",
+                json={
+                    "prompt": "Define me as calm and open.",
+                    "system_prompt": "IDENTITY SYSTEM PROMPT",
+                    "style": "identity",
+                    "mode": "auto",
+                    "max_tokens": 5120,
+                    "no_intro_outro": True,
+                    "auto_lint": True,
+                },
+            )
+            self.assertEqual(r_long.status_code, 200)
+            long_events = parse_sse_events(self.client.get(f"/api/jobs/{r_long.json()['job_id']}/events").text)
+            long_done = [d for t, d in long_events if t == "done"][0]["result"]
+            self.assertEqual(long_done["mode_used"], "freeform")
+            self.assertEqual(long_done["length_used"], "long")
+            # 1 planner call + 3 core sections (the accidental ### closing was stripped!)
+            self.assertEqual(len(captured_calls), 4)
+            for section_call in captured_calls[1:]:
+                self.assertEqual(section_call["system_prompt"], "IDENTITY SYSTEM PROMPT")
+                self.assertIn("Seamless chain mode", section_call["user_prompt"])
+            self.assertNotIn("# closing", long_done["script"].lower())
 
     def test_render_rejects_male_voice(self) -> None:
         resp = self.client.post(

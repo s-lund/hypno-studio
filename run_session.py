@@ -220,9 +220,9 @@ def main() -> int:
     parser.add_argument("--ngl", type=int, default=None, help="Override GPU layers (-ngl)")
     parser.add_argument(
         "--style",
-        choices=["classic", "mantra"],
+        choices=["classic", "mantra", "identity"],
         default="classic",
-        help="Session style: classic (guided trance) or mantra (subconscious framing & repetition)",
+        help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements)",
     )
     parser.add_argument("--compact", action="store_true", help="Use compact system prompt")
     parser.add_argument(

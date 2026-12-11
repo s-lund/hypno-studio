@@ -61,6 +61,13 @@ SESSION_STYLES: list[dict[str, str]] = [
         "description": "Focuses on framing how deliberate repetition reshapes the listener's subconscious over time, with short mantras and pauses to repeat.",
         "placeholder": "Describe a topic, mood or setting for your session.",
     },
+    {
+        "id": "identity",
+        "name": "Identity Imprint",
+        "subtitle": "Direct 'you are' identity statements",
+        "description": "Reverses the mantra approach: no listener repetition. Directly defines the listener in second person ('you are...') to illustrate the requested qualities.",
+        "placeholder": "Describe a topic, mood or setting for your session.",
+    },
 ]
 SESSION_STYLE_IDS: set[str] = {s["id"] for s in SESSION_STYLES}
 
@@ -69,6 +76,8 @@ SYSTEM_PROMPT_FILES: dict[str, Path] = {
     "compact": PROMPTS_DIR / "system_prompt_compact.txt",
     "mantra_full": PROMPTS_DIR / "system_prompt_mantra.txt",
     "mantra_compact": PROMPTS_DIR / "system_prompt_mantra_compact.txt",
+    "identity_full": PROMPTS_DIR / "system_prompt_identity.txt",
+    "identity_compact": PROMPTS_DIR / "system_prompt_identity_compact.txt",
 }
 
 
@@ -281,6 +290,15 @@ def _normalize_saved_prompt_payload(path: Path, data: dict[str, Any]) -> dict[st
     except (TypeError, ValueError):
         max_tokens = 3072
     max_tokens = max(256, min(8192, max_tokens))
+    raw_length = data.get("length")
+    try:
+        length_key, _ = gen_mod.resolve_length_preset(
+            length=str(raw_length) if raw_length else None,
+            max_tokens=max_tokens,
+        )
+    except ValueError:
+        length_key, _ = gen_mod.resolve_length_preset(max_tokens=max_tokens)
+    no_intro_outro = bool(data.get("no_intro_outro", False))
     name = str(data.get("name") or path.stem).strip() or path.stem
     updated_at = str(data.get("updated_at") or "").strip()
     if not updated_at:
@@ -294,6 +312,8 @@ def _normalize_saved_prompt_payload(path: Path, data: dict[str, Any]) -> dict[st
         "style": style,
         "mode": mode,
         "max_tokens": max_tokens,
+        "length": length_key,
+        "no_intro_outro": no_intro_outro,
         "updated_at": updated_at,
     }
 
@@ -321,6 +341,8 @@ def list_saved_prompts() -> list[dict[str, Any]]:
                 "style": norm["style"],
                 "mode": norm["mode"],
                 "max_tokens": norm["max_tokens"],
+                "length": norm["length"],
+                "no_intro_outro": norm["no_intro_outro"],
                 "updated_at": norm["updated_at"],
             }
         )
@@ -605,6 +627,10 @@ class PipelineManager:
     def _run_generate(self, job: JobState, req: GenerateRequest) -> None:
         try:
             self.ensure_llama_running(job)
+            length_key, _ = gen_mod.resolve_length_preset(
+                length=req.length,
+                max_tokens=req.max_tokens,
+            )
 
             brief: gen_mod.SessionBrief | None = None
             if req.mode == "brief":
@@ -618,9 +644,21 @@ class PipelineManager:
                 brief = try_parse_structured_brief(req.prompt)
 
             if brief is not None:
-                raw_script = self._generate_from_brief(job, req, brief)
+                scaled_brief = gen_mod.apply_brief_options(
+                    brief,
+                    length_key=length_key,
+                    no_intro_outro=req.no_intro_outro,
+                )
+                raw_script = self._generate_from_brief(
+                    job,
+                    req,
+                    scaled_brief,
+                    no_intro_outro=req.no_intro_outro,
+                )
+            elif length_key == "long":
+                raw_script = self._generate_long_freeform(job, req)
             else:
-                raw_script = self._generate_freeform(job, req)
+                raw_script = self._generate_freeform(job, req, length_key=length_key)
 
             final_script = raw_script.strip() + "\n"
             lint_info: dict[str, Any] = {"fixes": [], "warnings": [], "errors": [], "applied": False}
@@ -644,6 +682,8 @@ class PipelineManager:
                 result={
                     "script": final_script,
                     "mode_used": "brief" if brief is not None else "freeform",
+                    "length_used": length_key,
+                    "no_intro_outro": req.no_intro_outro,
                     "lint": lint_info,
                     "stats": stats,
                     "vram": self.get_vram(),
@@ -656,12 +696,31 @@ class PipelineManager:
         finally:
             self._release_job(job)
 
-    def _generate_freeform(self, job: JobState, req: GenerateRequest) -> str:
-        job.stage = "Generating script..."
+    def _generate_freeform(
+        self,
+        job: JobState,
+        req: GenerateRequest,
+        length_key: str = "standard",
+    ) -> str:
+        _, preset = gen_mod.resolve_length_preset(length=length_key)
+        job.stage = f"Generating {preset['label'].lower()} script..."
         job.progress = None
-        job.emit("status", {"stage": job.stage, "log": "Streaming response from Gemma 4 (freeform prompt)..."})
+        chain_note = ", seamless chain" if req.no_intro_outro else ""
+        job.emit(
+            "status",
+            {
+                "stage": job.stage,
+                "log": f"Streaming response from Gemma 4 ({preset['label'].lower()} freeform{chain_note}, target ~{preset['target_words']} words)...",
+            },
+        )
 
-        user_prompt = req.prompt.strip()
+        user_prompt = gen_mod.build_freeform_user_prompt(
+            prompt=req.prompt,
+            style=req.style,
+            length_key=length_key,
+            no_intro_outro=req.no_intro_outro,
+        )
+        effective_max_tokens = req.max_tokens
         last_err: Exception | None = None
 
         for attempt in range(1, gen_mod.MAX_RETRIES + 2):
@@ -679,7 +738,7 @@ class PipelineManager:
                     base_url=self.llm_base_url,
                     system_prompt=req.system_prompt.strip(),
                     user_prompt=user_prompt,
-                    max_tokens=req.max_tokens,
+                    max_tokens=effective_max_tokens,
                     cancel_event=job.cancel_event,
                     on_token=lambda tok: job.emit("token", {"text": tok}),
                 )
@@ -701,18 +760,86 @@ class PipelineManager:
 
         raise RuntimeError(f"Generation failed after {gen_mod.MAX_RETRIES + 1} attempts: {last_err}")
 
+    def _generate_long_freeform(self, job: JobState, req: GenerateRequest) -> str:
+        """Expand a freeform prompt into a multi-section plan (~1150 words) and stream section-by-section."""
+        job.stage = "Planning long session structure..."
+        job.progress = 0.03
+        job.emit(
+            "status",
+            {
+                "stage": job.stage,
+                "progress": job.progress,
+                "log": f"Expanding prompt into a multi-section long-session plan ({req.style}, chain={req.no_intro_outro})...",
+            },
+        )
+
+        planner_sys, planner_user = gen_mod.build_long_outline_prompts(
+            prompt=req.prompt,
+            style=req.style,
+            no_intro_outro=req.no_intro_outro,
+        )
+        planned_brief: gen_mod.SessionBrief | None = None
+        try:
+            outline_text, _, elapsed = stream_chat_completion(
+                base_url=self.llm_base_url,
+                system_prompt=planner_sys,
+                user_prompt=planner_user,
+                max_tokens=1024,
+                cancel_event=job.cancel_event,
+                on_token=lambda _tok: None,
+            )
+            parsed = try_parse_structured_brief(outline_text)
+            if parsed is not None and len(parsed.sections) >= 3:
+                planned_brief = gen_mod.apply_brief_options(
+                    parsed,
+                    length_key="standard",
+                    no_intro_outro=req.no_intro_outro,
+                )
+                job.emit(
+                    "status",
+                    {
+                        "stage": f"Planned {len(planned_brief.sections)} sections",
+                        "log": f"Planned '{planned_brief.title}' ({len(planned_brief.sections)} sections) in {elapsed:.1f}s.",
+                    },
+                )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            job.emit(
+                "status",
+                {
+                    "stage": "Using fallback long-session plan...",
+                    "log": f"Outline planner fallback ({exc}); using structured template.",
+                },
+            )
+
+        if planned_brief is None:
+            planned_brief = gen_mod.build_fallback_long_brief(
+                prompt=req.prompt,
+                style=req.style,
+                no_intro_outro=req.no_intro_outro,
+            )
+
+        return self._generate_from_brief(
+            job,
+            req,
+            planned_brief,
+            no_intro_outro=req.no_intro_outro,
+        )
+
     def _generate_from_brief(
         self,
         job: JobState,
         req: GenerateRequest,
         brief: gen_mod.SessionBrief,
+        no_intro_outro: bool = False,
     ) -> str:
         total = len(brief.sections)
         generated: list[tuple[str, str]] = []
         job.emit(
             "status",
             {
-                "stage": f"Detected structured brief ({total} sections)",
+                "stage": f"Generating {total} sections",
                 "log": f"Generating '{brief.title}' section-by-section ({total} sections)...",
             },
         )
@@ -728,6 +855,7 @@ class PipelineManager:
                 section_index=idx,
                 total_sections=total,
                 prior_sections=generated,
+                no_intro_outro=no_intro_outro,
             )
 
             section_text: str | None = None
@@ -1082,7 +1210,7 @@ class PipelineManager:
 
 
 class SaveSystemPromptRequest(BaseModel):
-    style: Literal["classic", "mantra"] = "classic"
+    style: Literal["classic", "mantra", "identity"] = "classic"
     variant: Literal["full", "compact"] = "full"
     content: str
 
@@ -1090,8 +1218,11 @@ class SaveSystemPromptRequest(BaseModel):
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     system_prompt: str = Field(..., min_length=1)
+    style: Literal["classic", "mantra", "identity"] = "classic"
     mode: Literal["auto", "freeform", "brief"] = "auto"
     max_tokens: int = Field(default=3072, ge=256, le=8192)
+    length: Literal["short", "standard", "long"] | None = None
+    no_intro_outro: bool = False
     auto_lint: bool = True
 
 
@@ -1107,9 +1238,11 @@ class SaveScriptRequest(BaseModel):
 class SavePromptRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     prompt: str = Field(..., min_length=1)
-    style: Literal["classic", "mantra"] = "classic"
+    style: Literal["classic", "mantra", "identity"] = "classic"
     mode: Literal["auto", "freeform", "brief"] = "auto"
     max_tokens: int = Field(default=3072, ge=256, le=8192)
+    length: Literal["short", "standard", "long"] | None = None
+    no_intro_outro: bool = False
 
 
 class PickFolderRequest(BaseModel):
@@ -1241,7 +1374,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.get("/api/system-prompt")
     def api_get_system_prompt(
-        style: Literal["classic", "mantra"] = Query(default="classic"),
+        style: Literal["classic", "mantra", "identity"] = Query(default="classic"),
         variant: Literal["full", "compact"] = Query(default="full"),
     ) -> dict[str, Any]:
         key = system_prompt_key(style, variant)
@@ -1299,6 +1432,10 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid prompt name.") from exc
 
+        length_key, _ = gen_mod.resolve_length_preset(
+            length=req.length,
+            max_tokens=req.max_tokens,
+        )
         updated_at = datetime.now().isoformat(timespec="seconds")
         payload = {
             "name": display_name,
@@ -1306,6 +1443,8 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "style": req.style,
             "mode": req.mode,
             "max_tokens": req.max_tokens,
+            "length": length_key,
+            "no_intro_outro": req.no_intro_outro,
             "updated_at": updated_at,
         }
         tmp_path = target.with_suffix(".tmp")
@@ -1319,6 +1458,8 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "style": req.style,
             "mode": req.mode,
             "max_tokens": req.max_tokens,
+            "length": length_key,
+            "no_intro_outro": req.no_intro_outro,
             "updated_at": updated_at,
             "prompts": list_saved_prompts(),
         }
