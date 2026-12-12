@@ -24,6 +24,19 @@ Studio remembers performance and model choices in this browser. It starts with Q
 | Speech | [Chatterbox Original](https://huggingface.co/ResembleAI/chatterbox) | English speech with a built-in voice or a local WAV reference. Expression and guidance apply throughout. |
 | Speech | [Chatterbox Turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) | English speech with a built-in voice or a local WAV longer than five seconds. |
 
+### Review speech and replace a line
+
+Studio checks the isolated spoken lines before adding background audio, reverb or mastering. For sentence-level editing put one sentence on each line. If you put two sentences together they share a take.
+
+1. Choose **Audio + spoken words** for automatic checks, **Audio only** for a faster pass or **Off** to skip review. Studio remembers the choice in this browser.
+2. After rendering, open **Review speech**. Filter to flagged lines or listen to any line. Select the timestamp to hear it in the current mix. Checks flag possible word changes, long silences, unusual timing, low volume and clipping. A flag is a listening suggestion. Speech recognition can mishear a good take.
+3. Select **Regenerate** for one occurrence or **Regenerate flagged** to try all flagged selections. Retakes use the rendered script, voice, delivery and pacing, even if the editor changed afterward.
+4. Listen and select the take you want for each line. **Export revised copy** creates a separate MP3 and optional FLAC using cached speech. All takes remain available in the current review. To go back, select **Original** and export another copy.
+
+The review and selected takes last until you refresh, start a new review or restart Studio. Save a revised copy before leaving the page. A new render from a saved text script uses the default takes. Revisions check that the cached speech still matches what you reviewed.
+
+Word checks use the local Whisper `base.en` model. If it is unavailable Studio continues with audio checks and displays a warning. To download it once, run `python render.py scripts/test_10lines.txt --check` with the main environment active and the GPU available. Studio caches voice previews and transcripts under `cache/reviews/`. You can remove this folder when Studio is closed. Retake WAVs share the raw speech cache.
+
 ### Add or repair models
 
 On a working installation, run `.\setup_models.ps1` once for all three alternatives. To install just one, use the corresponding command below. Close and reopen Studio or refresh the page when setup finishes.

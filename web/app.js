@@ -122,6 +122,27 @@
     toast: document.getElementById("toast"),
   };
 
+  const speechReview = createSpeechReview({
+    mix: els.audioPlayer, sample: sampleAudio, submit: submitReview, notify: showToast,
+  });
+  const qualityMode = document.getElementById("quality-mode");
+  function describeReview() {
+    document.getElementById("quality-hint").textContent = {
+      full: "Check timing and volume, then compare words with local Whisper. Adds processing time.",
+      quick: "Check timing and volume. Listen and regenerate lines without transcription.",
+      off: "Skip checks and line previews for this render.",
+    }[qualityMode.value];
+  }
+  try {
+    const saved = localStorage.getItem("hypno_quality");
+    if (["full", "quick", "off"].includes(saved)) qualityMode.value = saved;
+  } catch { /* Optional preference */ }
+  describeReview();
+  qualityMode.addEventListener("change", () => {
+    remember("quality", qualityMode.value);
+    describeReview();
+  });
+
   let toastTimer = null;
   function showToast(msg, kind = "ok") {
     els.toast.textContent = msg;
@@ -289,6 +310,8 @@
     const llm = state.llms.find(m => m.id === els.llm.value);
     const engine = selectedEngine();
     const waiting = state.busy || state.loadingSample || state.savingDefault;
+    speechReview.lock(waiting);
+    qualityMode.disabled = waiting;
     els.generateBtn.disabled = waiting || !llm?.ready;
     els.renderBtn.disabled = waiting || !engine?.ready || !selectedVoice();
     els.stopLlmBtn.disabled = waiting || !state.canUnload;
@@ -1256,6 +1279,48 @@
     els.beatHzWrap.classList.toggle("hidden", val !== "binaural");
   });
 
+  function showOutput(result) {
+    speechReview.load(result);
+    state.lastOutputPath = result.output_mp3;
+    els.audioFilename.textContent = `${result.filename} (${formatBytes(result.file_size_bytes)})`;
+    els.audioPath.textContent = result.output_mp3;
+    const cacheBusted = `${result.audio_url}?t=${Date.now()}`;
+    els.audioPlayer.src = cacheBusted;
+    els.downloadMp3Link.href = result.audio_url;
+    els.downloadMp3Link.download = result.filename;
+    els.audioResult.classList.remove("hidden");
+    showActivity(`MP3 created: ${result.filename}`, 1, "done");
+    showToast(`MP3 saved to ${result.output_mp3}`);
+  }
+
+  async function submitReview(id, edit) {
+    const recording = edit.action === "retake";
+    els.audioPlayer.pause();
+    clearLog();
+    setBusy(true);
+    showActivity(recording ? "Preparing new takes…" : "Exporting a revised copy…", 0.02);
+    try {
+      const job = await apiFetch("/api/reviews/" + encodeURIComponent(id), {
+        method: "POST", body: JSON.stringify(edit),
+      });
+      subscribeJob(job.job_id, {
+        onDone(result) {
+          if (recording) {
+            speechReview.load(result);
+            showActivity("New takes ready. Compare them and choose which to keep.", 1, "done");
+          } else {
+            showOutput(result);
+            els.audioPlayer.scrollIntoView({block: "center"});
+          }
+        },
+      });
+    } catch (err) {
+      setBusy(false);
+      showActivity(err.message, 0, "error");
+      showToast(err.message, "error");
+    }
+  }
+
   els.renderBtn.addEventListener("click", async () => {
     const script = els.scriptInput.value.trim();
     if (!script) {
@@ -1280,6 +1345,7 @@
           ...speechSettings(),
           voice: els.voice.value,
           auto_lint: els.renderAutoLint.checked,
+          review: qualityMode.value,
           reverb: els.optReverb.checked,
           bed: els.optBed.value,
           beat_hz: parseFloat(els.optBeat.value) || 6.0,
@@ -1299,16 +1365,7 @@
           if (result.lint && result.lint.applied) {
             showLintBanner(result.lint);
           }
-          state.lastOutputPath = result.output_mp3;
-          els.audioFilename.textContent = `${result.filename} (${formatBytes(result.file_size_bytes)})`;
-          els.audioPath.textContent = result.output_mp3;
-          const cacheBusted = `${result.audio_url}?t=${Date.now()}`;
-          els.audioPlayer.src = cacheBusted;
-          els.downloadMp3Link.href = result.audio_url;
-          els.downloadMp3Link.download = result.filename;
-          els.audioResult.classList.remove("hidden");
-          showActivity(`MP3 created: ${result.filename}`, 1, "done");
-          showToast(`MP3 saved to ${result.output_mp3}`);
+          showOutput(result);
         },
       });
     } catch (err) {

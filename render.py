@@ -588,7 +588,7 @@ def synthesize_batch(model, batch: list[SayEvent], engine: catalog.TtsId,
 
 def synthesis_plan(
     lines: list[SayEvent], engine: catalog.TtsId, model_id: str, voice: str,
-    exaggeration: float, cfg_weight: float,
+    exaggeration: float, cfg_weight: float, variants: list[str] | None = None,
 ) -> tuple[list[str], list[int], Path | None]:
     reference = None
     if engine != "qwen3":
@@ -613,6 +613,10 @@ def synthesis_plan(
                 if line.voice not in catalog.QWEN_VOICES:
                     raise ValueError(f"Unknown Qwen3-TTS speaker '{line.voice}' on line {line.line_no}.")
         keys = [cache_key(line.text, line.style, line.voice, model_id) for line in lines]
+    if variants:
+        # A take belongs to one occurrence. Never overwrite the shared default WAV.
+        keys = [hashlib.sha256(f"{key}:{take}".encode()).hexdigest() if take else key
+                for key, take in zip(keys, variants, strict=True)]
     unique = {}
     for idx, key in enumerate(keys):
         unique.setdefault(key, idx)
@@ -790,6 +794,7 @@ def render_script(
     session: SpeechSession | None = None,
     cache_only: bool = False,
     profile: catalog.Profile = "balanced",
+    review: dict | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     default_voice = default_voice or catalog.DEFAULT_VOICES[tts]
@@ -814,8 +819,19 @@ def render_script(
     if not say_events:
         raise ValueError(f"No spoken lines found in {script_path}")
 
+    retake = review and review["action"] == "retake"
+    positions = list(range(1, len(say_events) + 1))
+    variants = None
+    if review:
+        if retake:
+            positions = sorted(map(int, review["variants"]))
+            if not positions or positions[0] < 1 or positions[-1] > len(say_events):
+                raise ValueError("Invalid line selection.")
+            # Parsing the full script first preserves inherited voice, style and speed.
+            events = say_events = [say_events[i - 1] for i in positions]
+        variants = [review["variants"].get(str(i), "") for i in positions]
     keys, missing_indices, reference = synthesis_plan(
-        say_events, tts, model_id, default_voice, exaggeration, cfg_weight,
+        say_events, tts, model_id, default_voice, exaggeration, cfg_weight, variants,
     )
     print(
         f"Script: {script_path.name} | {len(say_events)} spoken line(s) | "
@@ -874,6 +890,7 @@ def render_script(
     # Small clean lead-in (0.2s)
     lead_in_added = False
 
+    cursor = 0.2  # Lead-in precedes even an initial explicit pause.
     for ev in events:
         if isinstance(ev, (StyleEvent, SpeedEvent, VoiceEvent)):
             continue
@@ -883,6 +900,7 @@ def render_script(
                 # Defer pause until we know SR, or assume 24000
                 sample_rate = 24000
             timeline.append(np.zeros(int(round(sample_rate * ev.seconds)), dtype=np.float32))
+            cursor += len(timeline[-1]) / sample_rate
             total_explicit_pause_s += ev.seconds
             last_was_say = False
             last_was_pause = True
@@ -891,6 +909,7 @@ def render_script(
         if isinstance(ev, ParagraphPauseEvent):
             if last_was_say and not last_was_pause and sample_rate is not None:
                 timeline.append(np.zeros(int(round(sample_rate * para_gap)), dtype=np.float32))
+                cursor += len(timeline[-1]) / sample_rate
                 last_was_say = False
                 last_was_pause = True
             continue
@@ -911,6 +930,7 @@ def render_script(
 
             if last_was_say and not last_was_pause:
                 timeline.append(np.zeros(int(round(sample_rate * line_gap)), dtype=np.float32))
+                cursor += len(timeline[-1]) / sample_rate
 
             final_dur = len(stretched) / float(sample_rate)
 
@@ -920,7 +940,8 @@ def render_script(
             last_was_pause = False
 
             rec: dict[str, Any] = {
-                "chunk_index": say_idx,
+                "chunk_index": positions[say_idx - 1],
+                "start_s": round(cursor, 3),
                 "line_no": ev.line_no,
                 "text": ev.text,
                 "voice": ev.voice,
@@ -931,8 +952,9 @@ def render_script(
                 "final_duration_s": round(final_dur, 3),
                 "cached": (say_idx - 1) not in missing_indices,
             }
+            cursor += final_dur
             chunk_records.append(rec)
-            if run_check:
+            if run_check or review:
                 chunk_wavs_for_check.append((stretched, sample_rate))
 
             if keep_chunks:
@@ -944,6 +966,19 @@ def render_script(
                 )
 
     assert sample_rate is not None
+    if review:
+        from audio_review import Reviewer
+
+        reviewer = Reviewer(CACHE_DIR / "reviews", HF_CACHE_DIR / "faster_whisper", review["words"],
+                            prefer_cuda=bool(tts_calls) and profile != "background")
+        for i, (record, (audio, sr)) in enumerate(zip(chunk_records, chunk_wavs_for_check, strict=True), 1):
+            print(f"Reviewing speech {i}/{len(chunk_records)}")
+            reviewer.inspect(record, audio, sr)
+        if review["action"] == "export" and [row["clip"] for row in chunk_records] != review["expected"]:
+            raise RuntimeError("The cached audio changed since review. Render the original script again.")
+        if retake:
+            # Preview only. The original mix remains untouched until a new export.
+            return {"chunks": chunk_records, "warning": reviewer.warning}
     # Small clean tail (0.5s)
     timeline.append(np.zeros(int(round(sample_rate * 0.5)), dtype=np.float32))
     voice_track = np.concatenate(timeline).astype(np.float32)
@@ -998,6 +1033,7 @@ def render_script(
         "explicit_pauses_s": round(total_explicit_pause_s, 2),
         "stretch_backend": stretch_backend,
         "sanity_warnings": sanity_warnings,
+        "warning": reviewer.warning if review else None,
         "chunks": chunk_records,
     }
 
@@ -1093,6 +1129,7 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
         action="store_true",
         help="Print per-chunk duration and speed table after rendering",
     )
+    parser.add_argument("--review-plan", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--cache-only", action="store_true", help="Mix existing audio without starting CUDA")
     args = parser.parse_args(argv)
 
@@ -1141,7 +1178,10 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
             keep_chunks=args.keep_chunks,
             run_check=args.check,
             whisper_model=args.whisper_model,
+            review=json.loads(args.review_plan.read_text(encoding="utf-8")) if args.review_plan else None,
         )
+        if args.review_plan:
+            args.review_plan.with_suffix(".result.json").write_text(json.dumps(summary), encoding="utf-8")
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

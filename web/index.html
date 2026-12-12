@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
 </head>
 <body>
   <header class="topbar">
@@ -232,6 +232,15 @@
         <label for="output-dir">Save to</label>
         <div class="row"><input id="output-dir" type="text" placeholder="Output folder" /><button id="browse-folder-btn" class="btn">Browse</button></div>
       </div>
+      <div class="field">
+        <label for="quality-mode">Audio review</label>
+        <select id="quality-mode" aria-describedby="quality-hint">
+          <option value="full">Audio + spoken words</option>
+          <option value="quick">Audio only · faster</option>
+          <option value="off">Off</option>
+        </select>
+        <p class="hint" id="quality-hint">Check each line locally and compare new takes after rendering.</p>
+      </div>
       <button id="render-btn" class="btn primary" disabled>
         <svg viewBox="0 0 24 24"><path d="M3 9v6m4-10v14m5-17v20m5-16v12m4-9v6"/></svg>
         Create MP3
@@ -239,6 +248,7 @@
       <div id="audio-result" class="stack hidden">
         <strong id="audio-filename"></strong>
         <p id="audio-path" class="hint"></p>
+        <button id="open-review" class="btn hidden"></button>
         <audio id="audio-player" controls preload="metadata"></audio>
         <div class="row">
           <button id="open-folder-btn" class="btn grow">Show in Explorer</button>
@@ -247,8 +257,29 @@
       </div>
     </section>
   </main>
+  <section class="review hidden" id="audio-review" aria-labelledby="review-title">
+    <div class="row review-head">
+      <span class="step">04</span>
+      <h2 id="review-title">Review speech</h2>
+      <span id="review-count" role="status"></span>
+      <button class="text-btn" id="back-to-mix">Back to full mix ↑</button>
+    </div>
+    <p class="hint" id="review-source"></p>
+    <p class="warn" id="review-warning"></p>
+    <fieldset id="review-actions">
+      <div class="row review-tools">
+        <label class="check"><input type="checkbox" id="review-filter" />Flagged only</label>
+        <button class="btn" id="retry-flagged">Regenerate flagged</button>
+        <span class="grow hint" id="review-selection"></span>
+        <button class="btn primary" id="export-review" disabled>Export revised copy</button>
+      </div>
+      <div id="review-lines"></div>
+    </fieldset>
+    <p class="hint">Listen to the isolated voice or use the timestamp to hear it in the current mix. Word checks can mishear speech. Choose a take before exporting. Your original file stays intact.</p>
+  </section>
   <footer>All processing stays on this computer. Studio reuses the speech model until it’s idle or you generate new text.</footer>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/review.js?v=6"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>

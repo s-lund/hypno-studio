@@ -536,6 +536,13 @@ class JobState:
                 self.subscribers.remove(q)
 
 
+@dataclass
+class AudioReview:
+    request: RenderRequest
+    # Occurrence -> take ID -> fingerprint of the audio the user heard.
+    allowed: dict[int, dict[str, str]]
+
+
 class PipelineManager:
     """Owns llama-server lifecycle, active job coordination, and rendered MP3 registry."""
 
@@ -551,6 +558,7 @@ class PipelineManager:
         self._active_job_id: str | None = None
         self._jobs: dict[str, JobState] = {}
         self._audio_tokens: dict[str, Path] = {}
+        self._reviews: dict[str, AudioReview] = {}
 
     def get_vram(self) -> dict[str, int] | None:
         vram = session_mod.query_vram_mib()
@@ -974,12 +982,13 @@ class PipelineManager:
 
         return "\n\n".join(t.strip() for _, t in generated)
 
-    def _speech_lines(self, tts, voice, exaggeration, cfg_weight, script, output, options, job=None, profile="balanced"):
+    def _speech_lines(self, tts, voice, exaggeration, cfg_weight, script, output, options, job=None,
+                      profile="balanced", action="render"):
         import render
 
         args = [str(script), "-o", str(output), "--tts", tts, "--voice", voice,
                 "--exaggeration", str(exaggeration), "--cfg-weight", str(cfg_weight), "--profile", profile, *options]
-        if render.all_cached(script, tts, voice, exaggeration, cfg_weight):
+        if action == "export" or (action == "render" and render.all_cached(script, tts, voice, exaggeration, cfg_weight)):
             # Do not evict either model just to change timing or the mix.
             # The child rechecks the cache before it can touch CUDA.
             yield from SpeechWorker(0).run(sys.executable, tts, [*args, "--cache-only"], job)
@@ -1038,136 +1047,213 @@ class PipelineManager:
         thread.start()
         return job
 
-    def _run_render(self, job: JobState, req: RenderRequest) -> None:
+    def start_review_job(self, review_id: str, edit: ReviewEdit) -> JobState:
+        with self._lock:
+            review = self._reviews.get(review_id)
+            if review is None:
+                raise HTTPException(404, "Review expired. Render the script again.")
+            if edit.action == "retake":
+                if not edit.lines or edit.takes or not set(edit.lines) <= review.allowed.keys():
+                    raise HTTPException(400, "Choose spoken lines from this review.")
+                variants = {index: uuid.uuid4().hex for index in set(edit.lines)}
+            else:
+                if edit.lines or any(take not in review.allowed.get(i, {}) for i, take in edit.takes.items()):
+                    raise HTTPException(400, "Choose a take from the matching line in this review.")
+                variants = edit.takes
+            job = self._acquire_job("render")
+            req = review.request.model_copy()
+            if edit.action == "export":
+                stem = Path(req.filename).stem
+                req.filename = f"{stem} - revision {job.id[:8]}.mp3"
+            threading.Thread(target=self._run_render, args=(job, req, edit.action, review_id, variants),
+                             daemon=True).start()
+            return job
+
+    def _review_result(self, review_id, req, action, variants, plan_path):
+        import render
+
+        report = json.loads(plan_path.with_suffix(".result.json").read_text(encoding="utf-8"))
+        rows = report["chunks"]
+        signatures = {}
+        for row in rows:
+            signature = row.pop("clip")
+            signatures[row["chunk_index"]] = signature
+            if not re.fullmatch(r"[a-f0-9]{64}", signature):
+                raise ValueError("Invalid review clip ID.")
+            path = render.CACHE_DIR / "reviews" / f"{signature}.wav"
+            row["audio_url"] = f"/api/audio/{self.register_audio(path)}"
+            row["take"] = variants.get(row["chunk_index"], "")
+        with self._lock:
+            if action == "render":
+                allowed = {index: {"": signature} for index, signature in signatures.items()}
+                self._reviews[review_id] = AudioReview(req, allowed)
+            elif action == "retake":
+                for row in rows:
+                    index = row["chunk_index"]
+                    self._reviews[review_id].allowed[index][row["take"]] = signatures[index]
+        return {"id": review_id, "lines": rows, "warning": report.get("warning")}
+
+    def _run_render(self, job: JobState, req: RenderRequest, action="render", review_id=None, variants=None) -> None:
         try:
-            engine = catalog.TTS[req.tts]
-            script_text = req.script.strip()
-            if not script_text:
-                raise ValueError("Script is empty. Generate or enter a script before rendering.")
-
-            lint_info: dict[str, Any] = {"fixes": [], "warnings": [], "errors": [], "applied": False}
-            if req.auto_lint:
-                job.stage = "Linting script before render..."
-                job.emit("status", {"stage": job.stage, "log": "Running lint auto-fix..."})
-                fixed, fixes, warnings, errors = lint_mod.lint_script(script_text)
-                lint_info = {
-                    "fixes": fixes,
-                    "warnings": warnings,
-                    "errors": errors,
-                    "applied": True,
-                }
-                if errors:
-                    raise ValueError("Lint found blocking errors: " + "; ".join(errors))
-                script_text = fixed
-                if fixes:
-                    job.emit("status", {"stage": job.stage, "log": f"Applied {len(fixes)} auto-fix(es)."})
-
-            # Prepare output path & save working script copy
-            out_dir = Path(req.output_dir.strip()) if req.output_dir.strip() else DEFAULT_OUTPUT_DIR
-            out_dir.mkdir(parents=True, exist_ok=True)
-            safe_filename = sanitize_mp3_filename(req.filename)
-            output_mp3 = (out_dir / safe_filename).resolve()
-
-            SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-            script_path = (SCRIPTS_DIR / f"{output_mp3.stem}.txt").resolve()
-            script_path.write_text(script_text.rstrip() + "\n", encoding="utf-8")
-
-            voice = req.voice or get_default_voice(req.tts)
-            cmd = [
-                "--bed",
-                req.bed,
-                "--beat",
-                str(req.beat_hz),
-                "--bed-db",
-                str(req.bed_db),
-                "--line-gap",
-                str(req.line_gap),
-                "--para-gap",
-                str(req.para_gap),
-            ]
-            if req.reverb:
-                cmd.append("--reverb")
-            if req.export_flac:
-                cmd.append("--flac")
-
-            job.stage = f"Rendering MP3 with {engine}..."
-            job.progress = 0.02
-            job.emit(
-                "status",
-                {
-                    "stage": job.stage,
-                    "progress": job.progress,
-                    "log": f"Starting {engine} render -> {output_mp3}",
-                },
-            )
-
-            to_synthesize: int | None = None
-            for line in self._speech_lines(req.tts, voice, req.exaggeration, req.cfg_weight,
-                                           script_path, output_mp3, cmd, job, req.profile):
-                m_tot = RENDER_TOTAL_RE.search(line)
-                if m_tot:
-                    to_synthesize = int(m_tot.group(2))
-                    if to_synthesize == 0:
-                        job.progress = 0.75
-                        job.stage = "All lines cached — mixing audio..."
-                m_tts = RENDER_TTS_CALL_RE.search(line)
-                if m_tts and to_synthesize and to_synthesize > 0:
-                    done_calls = int(m_tts.group(1))
-                    job.progress = min(0.85, 0.1 + 0.75 * (done_calls / float(to_synthesize)))
-                    job.stage = f"Synthesizing speech ({min(done_calls, to_synthesize)}/{to_synthesize})..."
-                elif "Loading TTS model" in line:
-                    job.stage = f"Loading {engine} onto GPU..."
-                    job.progress = 0.06
-                elif "TTS model loaded in" in line or "Reusing TTS model" in line:
-                    job.stage = f"Synthesizing speech with {engine}..."
-                    job.progress = 0.1
-                    job.emit("status", {"vram": self.get_vram(), "loaded_tts": req.tts})
-                elif "Preparing audio clips" in line:
-                    job.stage = "Adjusting timing and pauses..."
-                    job.progress = 0.86
-                elif "Applying light vocal reverb" in line:
-                    job.stage = "Applying vocal reverb..."
-                    job.progress = 0.88
-                elif "Mixing " in line and "background bed" in line:
-                    job.stage = "Mixing background audio bed..."
-                    job.progress = 0.91
-                elif "Normalizing to -16 LUFS" in line:
-                    job.stage = "Normalizing & encoding MP3..."
-                    job.progress = 0.95
-
-                job.emit("status", {"stage": job.stage, "progress": job.progress, "log": line})
-
-            if job.cancel_event.is_set():
-                raise InterruptedError("Render cancelled by user.")
-            if not output_mp3.exists():
-                raise RuntimeError(f"Render finished but MP3 was not found at {output_mp3}.")
-
-            audio_token = self.register_audio(output_mp3)
-            file_size = output_mp3.stat().st_size
-            job.stage = "MP3 ready"
-            job.progress = 1.0
-            job.finish(
-                "done",
-                result={
-                    "output_mp3": str(output_mp3),
-                    "filename": output_mp3.name,
-                    "output_dir": str(output_mp3.parent),
-                    "script_path": str(script_path),
-                    "script": script_text,
-                    "audio_url": f"/api/audio/{audio_token}",
-                    "file_size_bytes": file_size,
-                    "tts": req.tts,
-                    "voice": voice,
-                    "lint": lint_info,
-                    "vram": self.get_vram(),
-                },
-            )
+            with tempfile.TemporaryDirectory(prefix="studio_render_") as folder:
+                self._render_audio(job, req, Path(folder), action, review_id or job.id, variants or {})
         except InterruptedError as exc:
             job.finish("cancelled", error=str(exc))
         except Exception as exc:
             job.finish("error", error=str(exc))
         finally:
             self._release_job(job)
+
+    def _render_audio(self, job, req, folder, action, review_id, variants):
+        engine = catalog.TTS[req.tts]
+        script_text = req.script.strip()
+        if not script_text:
+            raise ValueError("Script is empty. Generate or enter a script before rendering.")
+
+        lint_info: dict[str, Any] = {"fixes": [], "warnings": [], "errors": [], "applied": False}
+        if req.auto_lint:
+            job.stage = "Linting script before render..."
+            job.emit("status", {"stage": job.stage, "log": "Running lint auto-fix..."})
+            fixed, fixes, warnings, errors = lint_mod.lint_script(script_text)
+            lint_info = {
+                "fixes": fixes,
+                "warnings": warnings,
+                "errors": errors,
+                "applied": True,
+            }
+            if errors:
+                raise ValueError("Lint found blocking errors: " + "; ".join(errors))
+            script_text = fixed
+            if fixes:
+                job.emit("status", {"stage": job.stage, "log": f"Applied {len(fixes)} auto-fix(es)."})
+
+        # Prepare output path & save working script copy
+        out_dir = Path(req.output_dir.strip()) if req.output_dir.strip() else DEFAULT_OUTPUT_DIR
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_filename = sanitize_mp3_filename(req.filename)
+        output_mp3 = (out_dir / safe_filename).resolve()
+
+        SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        script_path = (SCRIPTS_DIR / f"{output_mp3.stem}.txt").resolve()
+        if action == "retake":
+            script_path = folder / "retake.txt"
+            output_mp3 = folder / "retake.mp3"
+        if action == "export" and any(p.exists() for p in (script_path, output_mp3, output_mp3.with_suffix(".flac"))):
+            raise FileExistsError("That revision already exists. Retry to pick a new filename.")
+        script_path.write_text(script_text.rstrip() + "\n", encoding="utf-8")
+
+        voice = req.voice or get_default_voice(req.tts)
+        cmd = [
+            "--bed",
+            req.bed,
+            "--beat",
+            str(req.beat_hz),
+            "--bed-db",
+            str(req.bed_db),
+            "--line-gap",
+            str(req.line_gap),
+            "--para-gap",
+            str(req.para_gap),
+        ]
+        if req.reverb:
+            cmd.append("--reverb")
+        if req.export_flac:
+            cmd.append("--flac")
+
+        plan_path = folder / "review.json"
+        if req.review != "off":
+            plan = {"action": action, "variants": variants, "words": req.review == "full"}
+            if action == "export":
+                allowed = self._reviews[review_id].allowed
+                plan["expected"] = [takes[variants.get(i, "")] for i, takes in allowed.items()]
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            cmd.extend(["--review-plan", str(plan_path)])
+        job.stage = "Recording new takes…" if action == "retake" else f"Rendering MP3 with {engine}..."
+        job.progress = 0.02
+        job.emit(
+            "status",
+            {
+                "stage": job.stage,
+                "progress": job.progress,
+                "log": f"Recording with {engine}" if action == "retake" else f"Starting {engine} render -> {output_mp3}",
+            },
+        )
+
+        to_synthesize: int | None = None
+        for line in self._speech_lines(req.tts, voice, req.exaggeration, req.cfg_weight,
+                                       script_path, output_mp3, cmd, job, req.profile, action):
+            m_tot = RENDER_TOTAL_RE.search(line)
+            if m_tot:
+                to_synthesize = int(m_tot.group(2))
+                if to_synthesize == 0:
+                    job.progress = 0.75
+                    job.stage = "All lines cached — mixing audio..."
+            m_tts = RENDER_TTS_CALL_RE.search(line)
+            if m_tts and to_synthesize and to_synthesize > 0:
+                done_calls = int(m_tts.group(1))
+                job.progress = min(0.85, 0.1 + 0.75 * (done_calls / float(to_synthesize)))
+                job.stage = f"Synthesizing speech ({min(done_calls, to_synthesize)}/{to_synthesize})..."
+            elif "Loading TTS model" in line:
+                job.stage = f"Loading {engine} onto GPU..."
+                job.progress = 0.06
+            elif "TTS model loaded in" in line or "Reusing TTS model" in line:
+                job.stage = f"Synthesizing speech with {engine}..."
+                job.progress = 0.1
+                job.emit("status", {"vram": self.get_vram(), "loaded_tts": req.tts})
+            elif "Preparing audio clips" in line:
+                job.stage = "Adjusting timing and pauses..."
+                job.progress = 0.86
+            elif line.startswith("Reviewing speech "):
+                job.stage = line
+                current, count = map(int, line.split()[-1].split("/"))
+                job.progress = 0.86 + 0.08 * current / count
+            elif "Applying light vocal reverb" in line:
+                job.stage = "Applying vocal reverb..."
+                job.progress = 0.94
+            elif "Mixing " in line and "background bed" in line:
+                job.stage = "Mixing background audio bed..."
+                job.progress = 0.95
+            elif "Normalizing to -16 LUFS" in line:
+                job.stage = "Normalizing & encoding MP3..."
+                job.progress = 0.95
+
+            job.emit("status", {"stage": job.stage, "progress": job.progress, "log": line})
+
+        if job.cancel_event.is_set():
+            raise InterruptedError("Render cancelled by user.")
+        review = None
+        if req.review != "off":
+            snapshot = req.model_copy(update={"auto_lint": False, "script": script_text, "voice": voice,
+                                              "filename": safe_filename, "output_dir": str(out_dir.resolve())})
+            review = self._review_result(review_id, snapshot, action, variants, plan_path)
+        if action == "retake":
+            job.stage, job.progress = "New takes ready", 1.0
+            job.finish("done", result={"review": review})
+            return
+        if not output_mp3.exists():
+            raise RuntimeError(f"Render finished but MP3 was not found at {output_mp3}.")
+
+        audio_token = self.register_audio(output_mp3)
+        file_size = output_mp3.stat().st_size
+        job.stage = "MP3 ready"
+        job.progress = 1.0
+        job.finish(
+            "done",
+            result={
+                "review": review,
+                "output_mp3": str(output_mp3),
+                "filename": output_mp3.name,
+                "output_dir": str(output_mp3.parent),
+                "script_path": str(script_path),
+                "script": script_text,
+                "audio_url": f"/api/audio/{audio_token}",
+                "file_size_bytes": file_size,
+                "tts": req.tts,
+                "voice": voice,
+                "lint": lint_info,
+                "vram": self.get_vram(),
+            },
+        )
 
     def cancel_job(self, job_id: str) -> bool:
         job = self.get_job(job_id)
@@ -1244,7 +1330,14 @@ class SetDefaultVoiceRequest(BaseModel):
     voice: str = Field(..., min_length=1)
 
 
+class ReviewEdit(BaseModel):
+    action: Literal["retake", "export"]
+    lines: list[int] = Field(default_factory=list)
+    takes: dict[int, str] = Field(default_factory=dict)
+
+
 class RenderRequest(BaseModel):
+    review: Literal["off", "quick", "full"] = "off"
     profile: catalog.Profile = "balanced"
     tts: catalog.TtsId = "qwen3"
     exaggeration: float = Field(default=0.5, ge=0.25, le=1)
@@ -1535,6 +1628,11 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         job = mgr.start_render_job(req)
         return {"job_id": job.id, "kind": job.kind}
 
+    @application.post("/api/reviews/{review_id}")
+    def api_review(review_id: str, edit: ReviewEdit) -> dict[str, Any]:
+        job = mgr.start_review_job(review_id, edit)
+        return {"job_id": job.id, "kind": job.kind}
+
     @application.post("/api/jobs/{job_id}/cancel")
     def api_cancel_job(job_id: str) -> dict[str, Any]:
         cancelled = mgr.cancel_job(job_id)
@@ -1609,6 +1707,8 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         path = mgr.resolve_audio(token)
         if path is None or not path.is_file():
             raise HTTPException(status_code=404, detail="Audio file not found.")
+        if path.suffix.lower() == ".wav":
+            return FileResponse(path, media_type="audio/wav")
         return FileResponse(path, media_type="audio/mpeg", filename=path.name)
 
     if WEB_DIR.exists():
