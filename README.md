@@ -123,7 +123,7 @@ Choose **Performance** in the header or pass `--profile balanced`, `--profile sp
 | Profile | Text generation | Speech and export |
 | --- | --- | --- |
 | Balanced (default) | Adapts to free VRAM and saved tuning. | Up to 12 Qwen lines per batch and four audio workers. Releases unused GPU buffers after synthesis. |
-| Speed | Picks the fastest measured placement within the saved memory allowance. | Up to 12 Qwen lines and six audio workers. Keeps reusable GPU buffers between jobs in Studio. |
+| Speed | Picks the fastest measured placement within the saved memory allowance. | Up to 15 Qwen lines when memory permits, with six audio workers. Keeps reusable GPU buffers between jobs in Studio. |
 | Background | Lowers CPU priority, limits threads and reserves more VRAM with automatic placement. | Up to four Qwen lines, one audio worker and immediate speech unload after synthesis and export. |
 
 The default targets an RTX 5060 Ti with 16 GB of VRAM and 128 GB of system RAM.
@@ -131,15 +131,16 @@ The default targets an RTX 5060 Ti with 16 GB of VRAM and 128 GB of system RAM.
 - Text runs in one 16,384-token slot with Flash Attention and an 8-bit KV cache. Gemma adapts GPU layers to available memory. Qwen4 keeps its 11.5 GB per-layer embedding table in system RAM and splits experts between RAM and VRAM based on free memory. Close other GPU-heavy apps before starting a model.
 - An uncached preview or render releases the managed text server. Balanced and Speed move the speech model into system RAM during text generation. A small CUDA context stays active, which is taken into account when allocating VRAM. Background closes the speech worker instead. Changing speech engines also closes the previous worker. Fully cached remixes leave loaded models alone. **Unload model** releases both Studio models when idle. Logs are in `downloads/logs/`.
 - To override the defaults use `--ctx` and `--ngl` with `run_session.py`, or `-Ctx` and `-Ngl` with `start_llm.ps1`. A fixed GPU layer count disables automatic placement. Increasing context uses more memory.
-- Qwen3-TTS uses BF16 and batches up to twelve similarly sized lines. Long lines reduce the batch size automatically. If CUDA runs out of memory the renderer retries smaller batches. Use `render.py --batch-size 1` for individual lines. Chatterbox reuses the active speaker reference until the voice changes.
-- The default Qwen3 speech model uses CUDA Graphs for its residual code predictor. On first use per batch shape the worker checks sampled tokens against native generation with the same random state. Unsupported settings use native generation. A failed check disables the optimization for that worker.
+- Qwen3-TTS uses BF16. After loading the model, the renderer checks free VRAM and reusable PyTorch memory to size batches. Longer lines or competing GPU workloads reduce the batch size. Without a physical VRAM reading, Speed uses Balanced limits. If CUDA runs out of memory the renderer clears graph buffers and retries smaller batches. Changing batch size can change sampled speech. Use `render.py --batch-size 1` for individual lines. Chatterbox reuses the active speaker reference until the voice changes.
+- Qwen3-TTS, Chatterbox Original and Turbo reuse CUDA Graphs for repeated decoder steps. The first run for a batch shape captures the graph and checks its first output against native inference. Qwen also verifies its residual predictor with the same random state. Longer sequences continue with native decoding when the graph buffer fills. Moving speech to RAM clears the graphs.
+- The decoder optimization targets Qwen-TTS 0.1.1 with Transformers 4.57.3 and Chatterbox 0.1.7 with Transformers 5.2.0. Other versions keep native decoding. A capture error or verification mismatch disables that decoder graph for the worker. To compare against the previous decoder, set `$env:HYPNO_DISABLE_DECODER_GRAPHS = "1"` before launching Studio. Set it to `"0"` and restart to re-enable. Use fresh text for speed comparisons because cached clips skip synthesis.
 - Unchanged speech is reused from `cache/` across renders. Identical repeated phrases with the same delivery are synthesized once. Changing pauses, speed or the mix can reuse the original audio. Changing the engine, speaker, reference audio or applicable delivery settings creates new cache entries. CPU processing starts as soon as each batch finishes. Slowed clips are also stored in `cache/processed/`. These files accumulate across projects. You can clear this folder while Studio is idle to reclaim disk space without losing raw speech.
 
 ### Reuse and tune models
 
 By default Studio keeps a speech worker for five minutes after synthesis or moving speech into RAM. It shares the worker between previews and renders. Use `.\start_app.ps1 -TtsIdleSeconds 60` for one minute or `-TtsIdleSeconds 0` to release GPU memory after every job. Standalone CLI processes always exit after the job. Unload Studio's model before starting a separate GPU application.
 
-CPU mixing processes up to four distinct clips concurrently and reuses duplicate clips at the same speed. Use `python render.py scripts/evening_calm.txt --cache-only` for a remix that must never load a model. This stops if a line is missing from the cache.
+Balanced mode processes up to four distinct clips concurrently and reuses duplicate clips at the same speed. Use `python render.py scripts/evening_calm.txt --cache-only` for a remix that must never load a model. This stops if a line is missing from the cache.
 
 With Studio idle and its model unloaded, you can recalibrate text generation using the activated main environment.
 

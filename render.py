@@ -633,6 +633,7 @@ class SpeechSession:
         self.voice = None
         self.identity = None
         self.graphs = None
+        self.decoder_graphs = None
         self.parked = False
 
     def _move(self, device):
@@ -644,14 +645,18 @@ class SpeechSession:
                 if part is not None:
                     part.to(device)
 
+    def clear_graphs(self):
+        for graphs in (self.graphs, self.decoder_graphs):
+            if graphs is not None:
+                graphs.clear()
+
     def park(self):
         if self.model is None or self.parked:
             return
         import torch
 
         torch.cuda.synchronize()
-        if self.graphs:
-            self.graphs.clear()
+        self.clear_graphs()
         self._move("cpu")
         self.parked = True
         gc.collect()
@@ -670,6 +675,10 @@ class SpeechSession:
                 self.graphs = qwen_graph.install(self.model)
             elif engine != "qwen3":
                 self.original = self.model.conds
+            if engine != "qwen3" or model_id == DEFAULT_MODEL_ID:
+                import speech_graph
+
+                self.decoder_graphs = speech_graph.install(self.model, engine)
             print(f"TTS model loaded in {time.monotonic() - start:.1f}s.")
         elif self.identity != (engine, model_id):
             raise ValueError("Speech engine changed. Restart the speech worker.")
@@ -698,11 +707,37 @@ def all_cached(script: Path, engine: catalog.TtsId, voice: str, exaggeration: fl
     return not missing
 
 
-def batch_indices(pending, lines, limit, automatic):
+def available_speech_mib():
+    """Estimate usable physical memory after loading weights, including PyTorch's free blocks."""
+    import torch
+    from run_session import query_vram_mib
+
+    vram = query_vram_mib()
+    if not vram:
+        return None
+    # WDDM may report more memory through CUDA than is physically free.
+    free = min(vram[1] - vram[0], torch.cuda.mem_get_info()[0] // 2**20)
+    reusable = (torch.cuda.memory_reserved() - torch.cuda.memory_allocated()) // 2**20
+    return max(0, free + reusable)
+
+
+def batch_limits(profile, available_mib):
+    """Bound both batch size and padded work. Word counts only approximate audio length."""
+    if available_mib is None:
+        return (4 if profile == "background" else 12), 120
+    # Measured 12 Hz decoder peaks on the 5060 Ti. Leave room for graphs,
+    # allocator fragmentation and desktop activity. Long speech can still require a retry.
+    budget = max(1, (available_mib - 1400) // 52)
+    if profile == "speed" and budget >= 120:
+        return 15, min(135, budget)
+    return (4 if profile == "background" else 12), min(120, budget)
+
+
+def batch_indices(pending, lines, limit, automatic, word_limit=120):
     """Bound padded speech length. Long phrases need more decoder memory."""
     indices = pending[:limit]
     if automatic:
-        while len(indices) > 1 and len(indices) * max(len(lines[i].text.split()) for i in indices) > 120:
+        while len(indices) > 1 and len(indices) * max(len(lines[i].text.split()) for i in indices) > word_limit:
             indices.pop()
     return indices
 
@@ -719,13 +754,30 @@ def synthesize_missing(
         torch.cuda.reset_peak_memory_stats()
     # Do not keep a training graph alive with imported speaker conditioning tensors.
     with torch.no_grad():
-        model = (session or SpeechSession()).get(engine, model_id, reference, lines[0].voice, exaggeration)
+        active = session or SpeechSession()
+        model = active.get(engine, model_id, reference, lines[0].voice, exaggeration)
     # Group similarly sized sentences to minimize padding. Assembly retains script order.
     pending = sorted(missing, key=lambda i: len(lines[i].text))
     completed = calls = 0
-    size = 1 if engine != "qwen3" else (batch_size or (4 if profile == "background" else 12))
+    size, word_limit = 1, 120
+    automatic = engine == "qwen3" and batch_size is None
+    if automatic:
+        available = available_speech_mib() if len(pending) > 1 else None
+        size, word_limit = batch_limits(profile, available)
+        if available is not None:
+            print(f"Qwen batching: {available} MiB available, up to {size} lines and {word_limit} padded words.")
+    elif engine == "qwen3":
+        size = batch_size
+
+    retrying = False
     while pending:
-        indices = batch_indices(pending, lines, size, batch_size is None)
+        if retrying:
+            # Release the failed call's traceback before trimming PyTorch's allocator.
+            active.clear_graphs()
+            gc.collect()
+            torch.cuda.empty_cache()
+            retrying = False
+        indices = batch_indices(pending, lines, size, automatic, word_limit)
         if len(indices) > 1:
             print(f"Processing a batch of {len(indices)} lines.")
         try:
@@ -735,7 +787,7 @@ def synthesize_missing(
                 raise
             size = max(1, len(indices) // 2)
             print(f"GPU memory is tight. Retrying with batch size {size}.")
-            torch.cuda.empty_cache()
+            retrying = True
             continue
         calls += 1
         del pending[:len(indices)]
@@ -765,7 +817,7 @@ def synthesize_missing(
             completed += 1
             print(f"  [TTS {completed}] line {line.line_no}: {len(wav) / sr:.2f}s ({line.voice})")
     print(f"Peak PyTorch GPU memory reserved: {torch.cuda.max_memory_reserved() / 2**20:.0f} MiB")
-    del model
+    del model, active
     if profile != "speed" or session is None:
         gc.collect()
         torch.cuda.empty_cache()
@@ -1061,7 +1113,7 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
     parser.add_argument("--profile", choices=catalog.PROFILES, default="balanced")
     parser.add_argument("--tts", choices=catalog.TTS, default="qwen3")
     parser.add_argument("--voice", help="Speaker ID (defaults to serena for Qwen or builtin for Chatterbox)")
-    parser.add_argument("--batch-size", type=int, help="Override automatic Qwen batching (up to 12 lines by default)")
+    parser.add_argument("--batch-size", type=int, help="Override automatic Qwen batching (up to 12 lines in Balanced, 15 in Speed)")
     parser.add_argument("--exaggeration", type=float, default=0.5, help="Chatterbox expression (0.25–1)")
     parser.add_argument("--cfg-weight", type=float, default=0.5, help="Chatterbox guidance (0.1–1)")
     parser.add_argument(
