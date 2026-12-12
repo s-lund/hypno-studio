@@ -4,320 +4,251 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-mark" aria-hidden="true">◎</div>
-      <div>
-        <h1>Hypno Studio</h1>
-        <p class="subtitle">Local Script Generation &amp; Qwen3-TTS Audio Pipeline</p>
-      </div>
+      <svg viewBox="0 0 42 42" width="38" height="38" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+        <path d="M37 24a17 17 0 1 1-3-13M32 24a12 12 0 1 1-2-10M27 24a7 7 0 1 1-1-7"/>
+        <path stroke="var(--mint)" d="M20 21h7l3-4 3 12 3-9h4"/>
+      </svg>
+      <h1>Hypno Studio</h1>
+      <span class="local">Local</span>
+    </div>
+    <div class="performance">
+      <label for="profile">Performance</label>
+      <select class="compact" id="profile" aria-describedby="profile-help">
+        <option value="balanced">Balanced</option>
+        <option value="speed">Speed</option>
+        <option value="background">Background</option>
+      </select>
+      <small id="profile-help" aria-live="polite"></small>
     </div>
     <div class="status-cluster">
-      <span id="vram-pill" class="pill pill-muted" title="Current GPU VRAM usage">VRAM: —</span>
-      <span id="llm-pill" class="pill pill-muted" title="Local llama-server status">LLM: Checking…</span>
-      <button id="stop-llm-btn" class="btn btn-ghost btn-sm" type="button" disabled title="Stop llama-server to free GPU VRAM">
-        Free VRAM
-      </button>
+      <span id="llm-pill" class="pill">Connecting…</span>
+      <div class="memory">
+        <span id="vram-pill">GPU memory</span>
+        <meter id="vram-meter" aria-label="GPU memory used" min="0" max="100" value="0"></meter>
+      </div>
+      <button id="stop-llm-btn" class="btn" type="button" disabled title="Release Studio models from GPU and system memory">Unload model</button>
     </div>
   </header>
 
   <section id="activity-bar" class="activity-bar hidden" aria-live="polite">
-    <div class="activity-top">
-      <div class="activity-left">
-        <span id="activity-spinner" class="spinner" aria-hidden="true"></span>
-        <span id="activity-stage" class="activity-stage">Idle</span>
-      </div>
-      <div class="activity-actions">
-        <button id="toggle-log-btn" class="btn btn-ghost btn-xs" type="button">Show Log</button>
-        <button id="cancel-job-btn" class="btn btn-danger btn-xs hidden" type="button">Cancel</button>
-      </div>
+    <div class="row">
+      <span id="activity-spinner" class="spinner"></span>
+      <span id="activity-stage" class="grow">Idle</span>
+      <button id="toggle-log-btn" class="btn">Show log</button>
+      <button id="cancel-job-btn" class="btn btn-danger hidden">Cancel</button>
     </div>
-    <div class="progress-track">
-      <div id="progress-fill" class="progress-fill"></div>
-    </div>
-    <pre id="activity-log" class="activity-log hidden"></pre>
+    <div class="progress-track"><div id="progress-fill"></div></div>
+    <pre id="activity-log" class="hidden"></pre>
   </section>
 
   <main class="workspace">
-    <!-- LEFT COLUMN: Prompt + System Prompt -->
-    <div class="column">
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <span class="step-badge">1</span>
-            <h2>Prompt</h2>
-            <span id="prompt-dirty" class="badge badge-warn hidden">Unsaved edits</span>
+    <section class="panel write">
+      <div class="panel-head">
+        <span class="step">01</span><h2>Session</h2>
+        <span id="prompt-dirty" class="badge hidden">Unsaved edits</span>
+      </div>
+
+      <div class="field">
+        <div class="row"><label for="llm-model">Text model</label><small id="llm-quant"></small></div>
+        <select id="llm-model" aria-describedby="llm-hint"></select>
+        <p id="llm-hint" class="hint hidden"></p>
+      </div>
+
+      <div class="field">
+        <label>Session style</label>
+        <div id="style-grid" class="segmented" role="group" aria-label="Session style"></div>
+        <p id="style-help" class="hint"></p>
+      </div>
+
+      <div class="pair">
+        <label>Length
+          <select id="max-tokens">
+            <option value="1536">Short · 2–3 min</option>
+            <option value="3072" selected>Standard · 5–6 min</option>
+            <option value="5120">Long · 10–12 min</option>
+          </select>
+        </label>
+        <label>Prompt format
+          <select id="prompt-mode">
+            <option value="auto" selected>Auto-detect</option>
+            <option value="freeform">Freeform</option>
+            <option value="brief">Markdown brief</option>
+          </select>
+        </label>
+      </div>
+      <div class="field grow">
+        <div class="row">
+          <label for="prompt-input">Prompt</label>
+          <select id="brief-select" class="compact" aria-label="Load existing brief"><option>Load brief…</option></select>
+        </div>
+        <textarea id="prompt-input" rows="6" placeholder="Describe the session you want to create."></textarea>
+      </div>
+
+      <details>
+        <summary>Prompt library</summary>
+        <div class="stack">
+          <div class="row">
+            <select id="saved-prompt-select" aria-label="Load saved prompt"><option>Saved prompts…</option></select>
+            <button id="delete-prompt-btn" class="btn" disabled>Delete</button>
           </div>
-          <div class="header-controls">
-            <select id="brief-select" class="select select-sm" aria-label="Load existing brief">
-              <option value="">Load brief…</option>
-            </select>
-            <select id="prompt-mode" class="select select-sm" aria-label="Prompt mode" title="Auto detects structured Markdown briefs with ## Sections; otherwise sends as a freeform prompt">
-              <option value="auto" selected>Mode: Auto</option>
-              <option value="freeform">Mode: Freeform</option>
-              <option value="brief">Mode: Structured Brief</option>
-            </select>
+          <input id="prompt-name-input" type="text" maxlength="120" placeholder="Name this prompt" aria-label="Saved prompt name" />
+          <div class="row">
+            <button id="save-prompt-btn" class="btn grow">Save prompt</button>
+            <button id="save-next-prompt-btn" class="btn grow" title="Save a copy with the next version number">Save next version</button>
           </div>
         </div>
-
-        <div class="field-group">
-          <label class="field-label">Session Style</label>
-          <div id="style-grid" class="style-grid" role="radiogroup" aria-label="Session style">
-            <!-- Populated dynamically from /api/status -->
-          </div>
-        </div>
-
-        <div class="prompt-library" aria-label="Saved prompts">
-          <div class="prompt-library-row">
-            <select id="saved-prompt-select" class="select select-sm prompt-library-select" aria-label="Load saved prompt">
-              <option value="">Saved prompts…</option>
+      </details>
+      <details id="writing-options">
+        <summary>Writing options <span id="sysprompt-dirty" class="badge hidden">Unsaved edits</span></summary>
+        <div class="stack">
+          <label class="check"><input id="gen-auto-lint" type="checkbox" checked />Auto-fix generated tags and numbers</label>
+          <label class="check"><input id="gen-no-intro-outro" type="checkbox" />Skip intro and outro for chained sessions</label>
+          <div class="row"><label for="sysprompt-input">System prompt</label><small id="sysprompt-style-badge"></small></div>
+          <div class="row">
+            <select id="sysprompt-variant" aria-label="System prompt variant">
+              <option value="full">Full</option><option value="compact">Compact</option>
             </select>
-            <button id="delete-prompt-btn" class="btn btn-ghost btn-sm" type="button" disabled title="Delete the selected saved prompt">
-              Delete
-            </button>
+            <button id="reload-sysprompt-btn" class="btn">Reload</button>
+            <button id="save-sysprompt-btn" class="btn">Save to file</button>
           </div>
-          <div class="prompt-library-row">
-            <input
-              id="prompt-name-input"
-              class="input input-sm prompt-name-input"
-              type="text"
-              maxlength="120"
-              placeholder="Prompt name (e.g. topic_step_1)"
-              aria-label="Saved prompt name"
-            />
-            <button id="save-prompt-btn" class="btn btn-secondary btn-sm" type="button" title="Save prompt locally in saved_prompts/ (excluded from Git)">
-              Save
-            </button>
-            <button id="save-next-prompt-btn" class="btn btn-ghost btn-sm" type="button" title="Save as the next progression step (auto-increments version number)">
-              Save Next
-            </button>
-          </div>
+          <textarea id="sysprompt-input" rows="10" spellcheck="false"></textarea>
+          <p class="hint">Edits apply to your next script. Save to file to change the template permanently.</p>
         </div>
+      </details>
 
-        <textarea
-          id="prompt-input"
-          class="editor editor-prompt"
-          rows="9"
-          placeholder="Describe the session you want to create."
-        ></textarea>
+      <button id="generate-btn" class="btn primary" disabled>
+        <svg viewBox="0 0 24 24"><path d="m12 3 2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4L12 3ZM20 2v5m-2.5-2.5h5"/></svg>
+        Generate script
+      </button>
+    </section>
 
-        <div class="card-footer">
-          <div class="inline-options">
-            <label class="checkbox-label">
-              <input id="gen-auto-lint" type="checkbox" checked />
-              <span>Auto-lint result</span>
-            </label>
-            <label class="checkbox-label" title="Omit opening intro/framing/induction and closing outro/emergence so multiple files can be chained seamlessly">
-              <input id="gen-no-intro-outro" type="checkbox" />
-              <span>No intro &amp; outro (chainable)</span>
-            </label>
-            <label class="inline-field" title="Target duration and word count for generated scripts">
-              <span>Length</span>
-              <select id="max-tokens" class="select select-xs">
-                <option value="1536">Short (~2–3 min)</option>
-                <option value="3072" selected>Standard (~5–6 min)</option>
-                <option value="5120">Long (~10–12 min)</option>
-              </select>
-            </label>
+    <section class="panel script">
+      <div class="panel-head">
+        <span class="step">02</span><h2>Script</h2>
+        <select id="script-select" class="compact" aria-label="Load existing script"><option>Load script…</option></select>
+      </div>
+      <div class="editor-box grow">
+        <div class="toolbar">
+          <button data-tag="[pause 2]" title="Insert two seconds of silence">+ Pause</button>
+          <button data-tag="[speed 0.9]" title="Insert a tempo change">+ Speed</button>
+          <button data-tag="[style: Speak softly.]" data-qwen-only id="style-tag" title="Insert a delivery instruction">+ Style</button>
+          <button data-tag="[voice serena]" data-qwen-only id="voice-tag" title="Insert the selected Qwen voice">+ Voice</button>
+          <button id="undo-generation" class="hidden" title="Restore your previous script">Restore</button>
+        </div>
+        <textarea id="script-input" aria-label="Script editor" spellcheck="true" rows="17" placeholder="Your script will appear here as it’s written.&#10;&#10;You can also paste a script or open a saved one. Use one spoken phrase per line."></textarea>
+        <div id="script-stats">0 lines · 0 words</div>
+      </div>
+      <div id="lint-banner" class="lint-banner hidden" role="status"></div>
+      <details>
+        <summary>Script tag guide</summary>
+        <div class="stack guide">
+          <p><code>[pause 2]</code> Add 0.5 to 10 seconds of silence.</p>
+          <p><code>[speed 0.9]</code> Set tempo from 0.6 to 1 without shifting pitch.</p>
+          <p><code># Section</code> Mark a section without reading its name aloud.</p>
+          <p data-qwen-only><code>[style: Speak softly.]</code> Direct Qwen’s delivery.</p>
+          <p data-qwen-only><code id="voice-example">[voice serena]</code> Choose a speaker in Voice &amp; export, then use + Voice to switch speakers here.</p>
+        </div>
+      </details>
+      <div class="row script-actions">
+        <button id="lint-btn" class="btn grow" title="Check tags and spell out numbers">
+          <svg viewBox="0 0 24 24"><path d="m3 6 2 2 4-5M3 16l2 2 4-5M13 6h8m-8 10h8"/></svg>
+          Check &amp; fix
+        </button>
+        <button id="save-script-btn" class="btn grow" title="Save to scripts using the export file name">
+          <svg viewBox="0 0 24 24"><path d="M4 3h12l5 5v13H3V3h1Zm3 0v6h9V3M7 21v-8h10v8"/></svg>
+          Save script
+        </button>
+      </div>
+    </section>
+
+    <section class="panel audio">
+      <div class="panel-head"><span class="step">03</span><h2>Voice &amp; export</h2></div>
+      <div class="field">
+        <div class="row"><label for="tts-model">Speech model</label><small>English</small></div>
+        <select id="tts-model" aria-describedby="tts-hint"></select>
+        <p id="tts-hint" class="hint hidden"></p>
+      </div>
+      <div class="field">
+        <div class="row">
+          <label for="voice-select">Voice</label>
+          <button id="import-voice" class="text-btn hidden">+ Add WAV</button>
+          <input type="file" id="reference-file" class="hidden" accept=".wav,audio/wav" aria-label="Reference WAV" />
+        </div>
+        <div class="voice-box">
+          <div class="row">
+            <select id="voice-select" class="grow" aria-describedby="voice-description"></select>
+            <button id="default-voice" class="text-btn"></button>
           </div>
-          <button id="generate-btn" class="btn btn-primary" type="button">
-            Generate Script
+          <p id="voice-description" class="hint"></p>
+          <button id="preview-voice" class="preview">
+            <span id="preview-icon"></span><span id="preview-label">Preview</span>
+            <svg id="wave" viewBox="0 0 174 36" preserveAspectRatio="none" aria-hidden="true"></svg>
           </button>
         </div>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2>System Prompt</h2>
-            <span id="sysprompt-style-badge" class="badge badge-info">Classic Trance</span>
-            <span id="sysprompt-dirty" class="badge badge-warn hidden">Unsaved edits</span>
-          </div>
-          <div class="header-controls">
-            <select id="sysprompt-variant" class="select select-sm" aria-label="System prompt variant">
-              <option value="full" selected>Full Prompt</option>
-              <option value="compact">Compact Prompt</option>
-            </select>
-            <button id="reload-sysprompt-btn" class="btn btn-ghost btn-sm" type="button" title="Reload from file on disk">
-              Reload
-            </button>
-            <button id="save-sysprompt-btn" class="btn btn-secondary btn-sm" type="button" title="Save changes back to prompts/*.txt">
-              Save to File
-            </button>
-          </div>
+        <p class="hint" id="voice-help"></p>
+      </div>
+      <details id="chatterbox-controls" class="hidden">
+        <summary>Expression &amp; guidance</summary>
+        <div class="stack">
+        <div class="row"><label for="exaggeration">Expression</label><output for="exaggeration">0.50</output></div>
+        <input type="range" min="0.25" max="1" step="0.05" value="0.5" id="exaggeration" />
+        <div class="row"><label for="cfg-weight">Guidance</label><output for="cfg-weight">0.50</output></div>
+        <input type="range" min="0.1" max="1" step="0.05" value="0.5" id="cfg-weight" />
+        <p class="hint">Higher expression adds emphasis. Lower guidance can slow the delivery.</p>
         </div>
-
-        <p class="helper-text">
-          Edits here apply immediately to your next generation. Click <strong>Save to File</strong> only if you want to make them permanent on disk.
-        </p>
-
-        <textarea
-          id="sysprompt-input"
-          class="editor editor-system"
-          rows="13"
-          spellcheck="false"
-          aria-label="System prompt editor"
-        ></textarea>
-      </section>
-    </div>
-
-    <!-- RIGHT COLUMN: Script Editor + MP3 Creation -->
-    <div class="column">
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <span class="step-badge">2</span>
-            <h2>Script Editor</h2>
-            <span id="script-stats" class="stats-text">0 lines · 0 words</span>
-          </div>
-          <div class="header-controls">
-            <select id="script-select" class="select select-sm" aria-label="Load existing script">
-              <option value="">Load script…</option>
-            </select>
-            <button id="lint-btn" class="btn btn-secondary btn-sm" type="button" title="Validate and auto-fix script formatting for TTS">
-              Lint &amp; Fix
-            </button>
-            <button id="save-script-btn" class="btn btn-ghost btn-sm" type="button" title="Save script text to scripts/">
-              Save
-            </button>
-          </div>
+      </details>
+      <div class="field">
+        <label for="opt-bed">Background</label>
+        <select id="opt-bed">
+          <option value="none">Voice only</option><option value="pink">Pink noise</option><option value="binaural">Binaural beat · headphones</option>
+        </select>
+        <div id="bed-controls" class="pair hidden">
+          <label id="beat-hz-wrap">Beat (Hz)<input id="opt-beat" type="number" min="1" max="40" step="0.5" value="6" /></label>
+          <label>Volume (dB)<input id="opt-bed-db" type="number" min="-45" max="-6" value="-24" /></label>
         </div>
+        <label class="check"><input id="opt-reverb" type="checkbox" />Light vocal reverb</label>
+      </div>
 
-        <div id="lint-banner" class="lint-banner hidden" role="status"></div>
-
-        <textarea
-          id="script-input"
-          class="editor editor-script"
-          rows="16"
-          spellcheck="true"
-          placeholder="Your generated script will stream here. You can freely edit lines, pacing, or tags before creating the MP3."
-        ></textarea>
-
-        <details class="tag-help">
-          <summary>Tag quick reference</summary>
-          <div class="tag-grid">
-            <code>[style: Speak gently at an even pace.]</code><span>Voice delivery instruction</span>
-            <code>[pause 3]</code><span>Insert silence (0.5 – 10 sec)</span>
-            <code>[speed 0.85]</code><span>Pitch-preserving tempo (0.6 – 1.0)</span>
-            <code># induction / # framing / # identity imprint</code><span>Section comment (not spoken)</span>
+      <details>
+        <summary>Pacing &amp; audio options</summary>
+        <div class="stack">
+          <div class="pair">
+            <label>Line gap (s)<input id="opt-line-gap" type="number" min="0" max="5" step="0.1" value="0.6" /></label>
+            <label>Paragraph gap (s)<input id="opt-para-gap" type="number" min="0" max="10" step="0.1" value="1.2" /></label>
           </div>
-        </details>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <span class="step-badge">3</span>
-            <h2>MP3 Creation</h2>
-          </div>
-          <span class="helper-inline">Female voices · Qwen3-TTS</span>
+          <label class="check"><input id="render-auto-lint" type="checkbox" checked />Check and fix before rendering</label>
+          <label class="check"><input id="opt-flac" type="checkbox" />Also save lossless FLAC</label>
         </div>
+      </details>
 
-        <div class="field-group">
-          <label class="field-label">Speaker Voice</label>
-          <div id="voice-grid" class="voice-grid" role="radiogroup" aria-label="Female speaker voice">
-            <!-- Populated dynamically from /api/status -->
-          </div>
+      <div class="field export">
+        <label for="output-filename">File name</label>
+        <div class="suffix"><input id="output-filename" type="text" value="session" placeholder="session" /><span>.mp3</span></div>
+        <label for="output-dir">Save to</label>
+        <div class="row"><input id="output-dir" type="text" placeholder="Output folder" /><button id="browse-folder-btn" class="btn">Browse</button></div>
+      </div>
+      <button id="render-btn" class="btn primary" disabled>
+        <svg viewBox="0 0 24 24"><path d="M3 9v6m4-10v14m5-17v20m5-16v12m4-9v6"/></svg>
+        Create MP3
+      </button>
+      <div id="audio-result" class="stack hidden">
+        <strong id="audio-filename"></strong>
+        <p id="audio-path" class="hint"></p>
+        <audio id="audio-player" controls preload="metadata"></audio>
+        <div class="row">
+          <button id="open-folder-btn" class="btn grow">Show in Explorer</button>
+          <a id="download-mp3-link" class="btn grow" href="#" download>Download</a>
         </div>
-
-        <div class="output-row">
-          <div class="field-group field-folder">
-            <label class="field-label" for="output-dir">Output Folder</label>
-            <div class="input-with-btn">
-              <input id="output-dir" class="input" type="text" placeholder="C:\path\to\output" />
-              <button id="browse-folder-btn" class="btn btn-secondary" type="button">Browse…</button>
-            </div>
-          </div>
-
-          <div class="field-group field-filename">
-            <label class="field-label" for="output-filename">File Name</label>
-            <div class="input-with-suffix">
-              <input id="output-filename" class="input" type="text" value="session" placeholder="evening_calm" />
-              <span class="input-suffix">.mp3</span>
-            </div>
-          </div>
-        </div>
-
-        <details class="options-panel">
-          <summary>Audio &amp; Lint Options</summary>
-          <div class="options-grid">
-            <label class="checkbox-label">
-              <input id="render-auto-lint" type="checkbox" checked />
-              <span>Auto-lint script before rendering</span>
-            </label>
-            <label class="checkbox-label">
-              <input id="opt-reverb" type="checkbox" />
-              <span>Add subtle warm vocal reverb</span>
-            </label>
-            <label class="checkbox-label">
-              <input id="opt-flac" type="checkbox" />
-              <span>Also export lossless FLAC</span>
-            </label>
-
-            <div class="option-row">
-              <label class="field-label-sm" for="opt-bed">Background Bed</label>
-              <select id="opt-bed" class="select select-sm">
-                <option value="none" selected>None</option>
-                <option value="pink">Pink noise (soft rain/air)</option>
-                <option value="binaural">Binaural beat (headphones)</option>
-              </select>
-            </div>
-
-            <div id="bed-controls" class="option-subgrid hidden">
-              <div id="beat-hz-wrap" class="option-row">
-                <label class="field-label-sm" for="opt-beat">Binaural Beat (Hz)</label>
-                <input id="opt-beat" class="input input-sm" type="number" min="1" max="40" step="0.5" value="6.0" />
-              </div>
-              <div class="option-row">
-                <label class="field-label-sm" for="opt-bed-db">Bed Volume (dB)</label>
-                <input id="opt-bed-db" class="input input-sm" type="number" min="-45" max="-6" step="1" value="-24" />
-              </div>
-            </div>
-
-            <div class="option-subgrid">
-              <div class="option-row">
-                <label class="field-label-sm" for="opt-line-gap">Line Gap (sec)</label>
-                <input id="opt-line-gap" class="input input-sm" type="number" min="0" max="5" step="0.1" value="0.6" />
-              </div>
-              <div class="option-row">
-                <label class="field-label-sm" for="opt-para-gap">Paragraph Gap (sec)</label>
-                <input id="opt-para-gap" class="input input-sm" type="number" min="0" max="10" step="0.1" value="1.2" />
-              </div>
-            </div>
-          </div>
-        </details>
-
-        <div class="card-footer">
-          <p class="helper-text">
-            Automatically stops <code>llama-server</code> to free VRAM before starting Qwen3-TTS.
-          </p>
-          <button id="render-btn" class="btn btn-accent" type="button">
-            Create MP3
-          </button>
-        </div>
-
-        <div id="audio-result" class="audio-result hidden">
-          <div class="audio-result-header">
-            <div>
-              <strong id="audio-filename">output.mp3</strong>
-              <p id="audio-path" class="audio-path"></p>
-            </div>
-            <div class="header-controls">
-              <button id="open-folder-btn" class="btn btn-secondary btn-sm" type="button">Show in Explorer</button>
-              <a id="download-mp3-link" class="btn btn-ghost btn-sm" href="#" download>Download</a>
-            </div>
-          </div>
-          <audio id="audio-player" class="audio-player" controls preload="metadata"></audio>
-        </div>
-      </section>
-    </div>
+      </div>
+    </section>
   </main>
-
+  <footer>All processing stays on this computer. Studio reuses the speech model until it’s idle or you generate new text.</footer>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a tagged hypnosis script into finished audio using Qwen3-TTS + FFmpeg."""
+"""Render a tagged hypnosis script into finished audio using Qwen3-TTS or Chatterbox and FFmpeg."""
 
 from __future__ import annotations
 
@@ -16,22 +16,29 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import model_catalog as catalog
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 HF_CACHE_DIR = PROJECT_ROOT / "downloads" / "hf_cache"
 HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("HF_HOME", str(HF_CACHE_DIR))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+# Avoid forwarding thousands of tqdm redraws into Studio’s job log.
+os.environ.setdefault("TQDM_DISABLE", "1")
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
 
 import numpy as np
 import soundfile as sf
 
-DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+DEFAULT_MODEL_ID = catalog.QWEN_TTS_REPO
 DEFAULT_STYLE = "Speak softly and slowly, calm and soothing."
-DEFAULT_VOICE = "serena"
+DEFAULT_VOICE = catalog.DEFAULT_VOICES["qwen3"]
 DEFAULT_SPEED = 1.0
 
 CACHE_DIR = PROJECT_ROOT / "cache"
@@ -234,42 +241,61 @@ def time_stretch(
         except Exception as exc:
             print(f"  [WARN] pyrubberband failed ({exc}), falling back to ffmpeg.", file=sys.stderr)
 
-    # 2. FFmpeg rubberband filter (preferred) or atempo fallback
-    with tempfile.TemporaryDirectory(prefix="hypno_spd_") as tmpdir:
-        in_wav = Path(tmpdir) / "in.wav"
-        out_wav = Path(tmpdir) / "out.wav"
-        sf.write(in_wav, audio, sr, subtype="FLOAT")
+    # Use raw mono samples in memory, avoiding a pair of temporary files per line.
+    if use_ffmpeg_rubberband:
+        af = f"rubberband=tempo={speed:.5f}:pitch=1.0:transients=smooth:formant=preserved"
+        method = "ffmpeg-rubberband"
+    else:
+        af = f"atempo={speed:.5f}"
+        method = "ffmpeg-atempo"
+    proc = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-filter_threads", "1",
+         "-f", "f32le", "-ar", str(sr), "-ac", "1", "-i", "pipe:0",
+         "-af", af, "-ar", str(sr), "-f", "f32le", "pipe:1"],
+        input=np.asarray(audio, dtype="<f4").tobytes(), stdout=subprocess.PIPE, check=True,
+    )
+    return np.frombuffer(proc.stdout, dtype="<f4"), method
 
-        if use_ffmpeg_rubberband:
-            af = f"rubberband=tempo={speed:.5f}:pitch=1.0:transients=smooth:formant=preserved"
-            method = "ffmpeg-rubberband"
-        else:
-            af = f"atempo={speed:.5f}"
-            method = "ffmpeg-atempo"
 
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(in_wav),
-            "-af",
-            af,
-            "-ar",
-            str(sr),
-            "-c:a",
-            "pcm_f32le",
-            str(out_wav),
-        ]
-        subprocess.run(cmd, check=True)
-        stretched, out_sr = sf.read(out_wav, dtype="float32")
-        if stretched.ndim > 1:
-            stretched = stretched[:, 0]
-        if out_sr != sr:
-            raise RuntimeError(f"Unexpected sample rate after time-stretch: {out_sr} != {sr}")
-        return stretched, method
+def prepare_clip(key, speed, ffmpeg_bin, use_ffmpeg_rb, rubberband_cli):
+    wav, sr = sf.read(CACHE_DIR / f"{key}.wav", dtype="float32")
+    if wav.ndim > 1:
+        wav = wav.mean(axis=-1)
+    trimmed = apply_fades(trim_silence(wav, sr), sr)
+    stretched, method = time_stretch(trimmed, sr, speed, ffmpeg_bin, use_ffmpeg_rb, rubberband_cli)
+    return apply_fades(stretched, sr), sr, len(trimmed) / sr, method
+
+
+def cached_clip(key, speed, ffmpeg_bin, use_ffmpeg_rb, rubberband_cli):
+    """Reuse expensive tempo changes. Keep unmodified speech in the WAV cache only."""
+    args = key, speed, ffmpeg_bin, use_ffmpeg_rb, rubberband_cli
+    if abs(speed - 1) < 1e-4:
+        return prepare_clip(*args), False
+    raw = (CACHE_DIR / f"{key}.wav").stat()
+    stamp = (1, *args, raw.st_size, raw.st_mtime_ns)
+    target = CACHE_DIR / "processed" / (hashlib.sha256(repr(stamp).encode()).hexdigest() + ".npz")
+    try:
+        with np.load(target, allow_pickle=False) as data:
+            clip = data["audio"], int(data["sr"]), float(data["duration"]), str(data["method"])
+            return clip, True
+    except (OSError, EOFError, ValueError, KeyError, zipfile.BadZipFile):
+        pass
+    clip = prepare_clip(*args)
+    audio, sr, duration, method = clip
+    if rubberband_cli and method != "pyrubberband":
+        return clip, False  # Retry the preferred backend next time.
+    tmp = None
+    try:
+        target.parent.mkdir(exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
+            tmp = Path(f.name)
+            np.savez(f, audio=audio, sr=sr, duration=duration, method=method)
+        tmp.replace(target)
+    except OSError as exc:
+        print(f"[WARN] Could not cache processed audio ({exc}).")
+        if tmp:
+            tmp.unlink(missing_ok=True)
+    return clip, False
 
 
 def apply_reverb_ffmpeg(audio: np.ndarray, sr: int, ffmpeg_bin: str) -> np.ndarray:
@@ -514,11 +540,239 @@ def run_whisper_check(
     return flagged
 
 
+def load_speech_model(engine: catalog.TtsId, model_id: str):
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is unavailable. Check the NVIDIA driver and CUDA PyTorch installation.")
+    if engine != "qwen3":
+        if catalog.missing_chatterbox_files(engine):
+            raise FileNotFoundError(f"Run .\\setup_models.ps1 -Model {engine} to install the English weights.")
+        if engine == "turbo":
+            from chatterbox.tts_turbo import ChatterboxTurboTTS
+
+            return ChatterboxTurboTTS.from_local(catalog.TURBO_DIR, device="cuda")
+        from chatterbox.tts import ChatterboxTTS
+
+        return ChatterboxTTS.from_local(catalog.CHATTERBOX_DIR, device="cuda")
+
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from qwen_tts import Qwen3TTSModel
+
+    target = model_id
+    if not Path(target).exists():
+        try:
+            target = snapshot_download(model_id, local_files_only=True)
+        except LocalEntryNotFoundError:
+            pass  # Allow the Qwen loader to fetch a missing checkpoint on first use.
+    return Qwen3TTSModel.from_pretrained(
+        target, device_map="cuda:0", dtype=torch.bfloat16, attn_implementation="sdpa",
+    )
+
+
+def synthesize_batch(model, batch: list[SayEvent], engine: catalog.TtsId,
+                     exaggeration: float, cfg_weight: float) -> tuple[list[np.ndarray], int]:
+    if engine != "qwen3":
+        opts = {} if engine == "turbo" else dict(exaggeration=exaggeration, cfg_weight=cfg_weight)
+        import torch
+
+        with torch.no_grad():
+            audio = model.generate(batch[0].text, **opts)
+        return [audio.detach().cpu().numpy().reshape(-1)], model.sr
+    return model.generate_custom_voice(
+        text=[line.text for line in batch], language="English",
+        speaker=[line.voice for line in batch], instruct=[line.style for line in batch],
+    )
+
+
+def synthesis_plan(
+    lines: list[SayEvent], engine: catalog.TtsId, model_id: str, voice: str,
+    exaggeration: float, cfg_weight: float,
+) -> tuple[list[str], list[int], Path | None]:
+    reference = None
+    if engine != "qwen3":
+        if engine == "chatterbox" and not (0.25 <= exaggeration <= 1 and 0.1 <= cfg_weight <= 1):
+            raise ValueError("Chatterbox expression must be 0.25–1 and guidance must be 0.1–1.")
+        if voice != "builtin":
+            reference = catalog.reference_voices(engine).get(voice)
+            if not reference:
+                raise ValueError("Unknown Chatterbox voice. Choose Original or add a reference WAV.")
+        # Chatterbox has no natural-language delivery instructions or Qwen speakers.
+        # Pacing is applied after synthesis, so speed changes still reuse raw speech.
+        settings = f"{catalog.CHATTERBOX_REVISION}:{float(exaggeration)}:{float(cfg_weight)}"
+        repo = catalog.CHATTERBOX_REPO
+        if engine == "turbo":
+            repo, settings = catalog.TURBO_REPO, catalog.TURBO_REVISION
+        for line in lines:
+            line.voice = voice
+        keys = [cache_key(line.text, settings, voice, repo) for line in lines]
+    else:
+        if model_id == DEFAULT_MODEL_ID:
+            for line in lines:
+                if line.voice not in catalog.QWEN_VOICES:
+                    raise ValueError(f"Unknown Qwen3-TTS speaker '{line.voice}' on line {line.line_no}.")
+        keys = [cache_key(line.text, line.style, line.voice, model_id) for line in lines]
+    unique = {}
+    for idx, key in enumerate(keys):
+        unique.setdefault(key, idx)
+    missing = [idx for key, idx in unique.items() if not (CACHE_DIR / f"{key}.wav").is_file()]
+    return keys, missing, reference
+
+
+class SpeechSession:
+    """One CUDA model per worker. Keep the original conditions separate from imported voices."""
+
+    def __init__(self):
+        self.model = None
+        self.original = None
+        self.voice = None
+        self.identity = None
+        self.graphs = None
+        self.parked = False
+
+    def _move(self, device):
+        if self.identity[0] == "qwen3":
+            self.model.model.to(device)
+            self.model.model.speech_tokenizer.model.to(device)
+        else:
+            for part in (self.model.t3, self.model.ve, self.model.s3gen, self.original, self.model.conds):
+                if part is not None:
+                    part.to(device)
+
+    def park(self):
+        if self.model is None or self.parked:
+            return
+        import torch
+
+        torch.cuda.synchronize()
+        if self.graphs:
+            self.graphs.clear()
+        self._move("cpu")
+        self.parked = True
+        gc.collect()
+        torch.cuda.empty_cache()
+        print(f"Speech parked in RAM. PyTorch reserves {torch.cuda.memory_reserved() / 2**20:.0f} MiB on CUDA.")
+
+    def get(self, engine, model_id, reference, voice, exaggeration):
+        if self.model is None:
+            print(f"Loading TTS model {model_id} onto CUDA...")
+            start = time.monotonic()
+            self.model = load_speech_model(engine, model_id)
+            self.identity = (engine, model_id)
+            if engine == "qwen3" and model_id == DEFAULT_MODEL_ID:
+                import qwen_graph
+
+                self.graphs = qwen_graph.install(self.model)
+            elif engine != "qwen3":
+                self.original = self.model.conds
+            print(f"TTS model loaded in {time.monotonic() - start:.1f}s.")
+        elif self.identity != (engine, model_id):
+            raise ValueError("Speech engine changed. Restart the speech worker.")
+        elif self.parked:
+            start = time.monotonic()
+            self._move("cuda:0")
+            self.parked = False
+            print(f"Reusing TTS model {model_id} from RAM in {time.monotonic() - start:.2f}s.")
+        else:
+            print(f"Reusing TTS model {model_id} on CUDA.")
+        if engine != "qwen3" and voice != self.voice:
+            if reference is None:
+                self.model.conds = self.original
+            else:
+                self.model.prepare_conditionals(str(reference), exaggeration=0.0 if engine == "turbo" else exaggeration)
+            self.voice = voice
+        return self.model
+
+
+def all_cached(script: Path, engine: catalog.TtsId, voice: str, exaggeration: float, cfg_weight: float) -> bool:
+    """Preflight in Studio before deciding whether to release a model."""
+    lines = [e for e in parse_script(script, voice) if isinstance(e, SayEvent)]
+    if not lines:
+        raise ValueError("The script has no spoken lines.")
+    _, missing, _ = synthesis_plan(lines, engine, DEFAULT_MODEL_ID, voice, exaggeration, cfg_weight)
+    return not missing
+
+
+def batch_indices(pending, lines, limit, automatic):
+    """Bound padded speech length. Long phrases need more decoder memory."""
+    indices = pending[:limit]
+    if automatic:
+        while len(indices) > 1 and len(indices) * max(len(lines[i].text.split()) for i in indices) > 120:
+            indices.pop()
+    return indices
+
+
+def synthesize_missing(
+    lines: list[SayEvent], keys: list[str], missing: list[int], engine: catalog.TtsId,
+    model_id: str, reference: Path | None, exaggeration: float, cfg_weight: float, batch_size: int | None,
+    session: SpeechSession | None = None, on_cached=None, profile: catalog.Profile = "balanced",
+) -> tuple[int, list[str]]:
+    import torch
+
+    warnings = []
+    if session is not None:
+        torch.cuda.reset_peak_memory_stats()
+    # Do not keep a training graph alive with imported speaker conditioning tensors.
+    with torch.no_grad():
+        model = (session or SpeechSession()).get(engine, model_id, reference, lines[0].voice, exaggeration)
+    # Group similarly sized sentences to minimize padding. Assembly retains script order.
+    pending = sorted(missing, key=lambda i: len(lines[i].text))
+    completed = calls = 0
+    size = 1 if engine != "qwen3" else (batch_size or (4 if profile == "background" else 12))
+    while pending:
+        indices = batch_indices(pending, lines, size, batch_size is None)
+        if len(indices) > 1:
+            print(f"Processing a batch of {len(indices)} lines.")
+        try:
+            wavs, sr = synthesize_batch(model, [lines[i] for i in indices], engine, exaggeration, cfg_weight)
+        except torch.cuda.OutOfMemoryError:
+            if len(indices) == 1:
+                raise
+            size = max(1, len(indices) // 2)
+            print(f"GPU memory is tight. Retrying with batch size {size}.")
+            torch.cuda.empty_cache()
+            continue
+        calls += 1
+        del pending[:len(indices)]
+        for idx, wav in zip(indices, wavs, strict=True):
+            line = lines[idx]
+            for attempt in range(2):
+                wav = np.asarray(wav, dtype=np.float32)
+                if wav.ndim > 1:
+                    wav = wav.mean(axis=-1)
+                if wav.size > 0.3 * sr and np.isfinite(wav).all() and np.max(np.abs(wav)) > 0.01:
+                    break
+                if attempt:
+                    if not wav.size or not np.isfinite(wav).all() or not wav.any():
+                        raise RuntimeError(f"No usable speech on line {line.line_no}.")
+                    warnings.append(f"Line {line.line_no} is very short or quiet after retry.")
+                    print(f"[WARN] {warnings[-1]}")
+                else:
+                    retry, sr = synthesize_batch(model, [line], engine, exaggeration, cfg_weight)
+                    calls += 1
+                    wav = retry[0]
+            target = CACHE_DIR / f"{keys[idx]}.wav"
+            temp = target.with_suffix(".tmp.wav")
+            sf.write(temp, wav, sr, subtype="FLOAT")
+            temp.replace(target)
+            if on_cached:
+                on_cached(keys[idx])
+            completed += 1
+            print(f"  [TTS {completed}] line {line.line_no}: {len(wav) / sr:.2f}s ({line.voice})")
+    print(f"Peak PyTorch GPU memory reserved: {torch.cuda.max_memory_reserved() / 2**20:.0f} MiB")
+    del model
+    if profile != "speed" or session is None:
+        gc.collect()
+        torch.cuda.empty_cache()
+    return calls, warnings
+
+
 def render_script(
     script_path: Path,
     output_mp3: Path,
     model_id: str = DEFAULT_MODEL_ID,
-    default_voice: str = DEFAULT_VOICE,
+    default_voice: str | None = None,
     line_gap: float = 0.6,
     para_gap: float = 1.2,
     bed: str = "none",
@@ -529,7 +783,20 @@ def render_script(
     keep_chunks: bool = False,
     run_check: bool = False,
     whisper_model: str = "base.en",
+    tts: catalog.TtsId = "qwen3",
+    exaggeration: float = 0.5,
+    cfg_weight: float = 0.5,
+    batch_size: int | None = None,
+    session: SpeechSession | None = None,
+    cache_only: bool = False,
+    profile: catalog.Profile = "balanced",
 ) -> dict[str, Any]:
+    started = time.monotonic()
+    default_voice = default_voice or catalog.DEFAULT_VOICES[tts]
+    if tts != "qwen3":
+        model_id = catalog.TURBO_REPO if tts == "turbo" else catalog.CHATTERBOX_REPO
+    if batch_size is not None and batch_size < 1:
+        raise ValueError("Batch size must be at least one.")
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -547,10 +814,9 @@ def render_script(
     if not say_events:
         raise ValueError(f"No spoken lines found in {script_path}")
 
-    # Determine which spoken lines are already cached
-    keys = [cache_key(e.text, e.style, e.voice, model_id) for e in say_events]
-    missing_indices = [i for i, k in enumerate(keys) if not (CACHE_DIR / f"{k}.wav").exists()]
-
+    keys, missing_indices, reference = synthesis_plan(
+        say_events, tts, model_id, default_voice, exaggeration, cfg_weight,
+    )
     print(
         f"Script: {script_path.name} | {len(say_events)} spoken line(s) | "
         f"{len(say_events) - len(missing_indices)} cached, {len(missing_indices)} to synthesize | "
@@ -560,88 +826,35 @@ def render_script(
     tts_calls = 0
     sanity_warnings: list[str] = []
 
-    if missing_indices:
-        import torch
-        from qwen_tts import Qwen3TTSModel
+    if missing_indices and cache_only:
+        raise RuntimeError("The audio cache changed. Start the render again.")
 
-        t_load = time.monotonic()
-        load_target = model_id
-        if not Path(model_id).exists():
-            try:
-                from huggingface_hub import snapshot_download
+    # Start work on cache hits immediately. Each newly committed WAV can then be
+    # stretched on the CPU while the GPU generates the next batch.
+    speeds = {}
+    for key, line in zip(keys, say_events):
+        speeds.setdefault(key, set()).add(line.speed)
+    missing_keys = {keys[idx] for idx in missing_indices}
+    clips = {}
+    workers = {"background": 1, "balanced": 4, "speed": 6}[profile]
+    with ThreadPoolExecutor(max_workers=min(workers, os.cpu_count() or 1)) as pool:
+        def schedule(key):
+            for speed in speeds[key]:
+                clips[key, speed] = pool.submit(cached_clip, key, speed, ffmpeg_bin, use_ffmpeg_rb, rubberband_cli)
 
-                load_target = snapshot_download(model_id, local_files_only=True)
-            except Exception:
-                load_target = model_id
-        print(f"Loading TTS model {model_id} onto cuda:0 (bfloat16, sdpa)...")
-        model = Qwen3TTSModel.from_pretrained(
-            load_target,
-            device_map="cuda:0",
-            dtype=torch.bfloat16,
-            attn_implementation="sdpa",
-        )
-        print(f"TTS model loaded in {time.monotonic() - t_load:.1f}s.")
-
-        # Deduplicate synthesis within the same script if identical (text, style, voice) repeats
-        synthesized_this_run: set[str] = set()
-
-        for idx in missing_indices:
-            ev = say_events[idx]
-            k = keys[idx]
-            cpath = CACHE_DIR / f"{k}.wav"
-            if k in synthesized_this_run or cpath.exists():
-                continue
-
-            best_wav: np.ndarray | None = None
-            best_sr = 24000
-            passed = False
-
-            for attempt in range(1, 3):
-                tts_calls += 1
-                wavs, sr = model.generate_custom_voice(
-                    text=ev.text,
-                    language="English",
-                    speaker=ev.voice,
-                    instruct=ev.style,
-                )
-                wav = np.asarray(wavs[0], dtype=np.float32)
-                if wav.ndim > 1:
-                    wav = wav.mean(axis=-1).astype(np.float32)
-                dur = len(wav) / float(sr)
-                peak = float(np.max(np.abs(wav))) if wav.size > 0 else 0.0
-                best_wav, best_sr = wav, int(sr)
-
-                if dur > 0.3 and peak > 0.01:
-                    passed = True
-                    break
-                msg = (
-                    f"Line {ev.line_no} failed sanity check (attempt {attempt}/2): "
-                    f"dur={dur:.2f}s, peak={peak:.4f} for '{ev.text}'"
-                )
-                print(f"  [WARN] {msg}", file=sys.stderr)
-
-            if not passed:
-                warn_msg = (
-                    f"Line {ev.line_no} still failed sanity check after retry: '{ev.text}'"
-                )
-                sanity_warnings.append(warn_msg)
-                print(f"  [REPORT] {warn_msg}", file=sys.stderr)
-
-            if best_wav is not None and best_wav.size > 0:
-                sf.write(cpath, best_wav, best_sr, subtype="FLOAT")
-                synthesized_this_run.add(k)
-                print(
-                    f"  [TTS {tts_calls}] line {ev.line_no}: {len(best_wav) / best_sr:.2f}s "
-                    f"({ev.voice}, speed={ev.speed}) \"{ev.text[:55]}\""
-                )
-
-        # Explicitly free VRAM before optional whisper check or exit
-        del model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    else:
-        print("All spoken lines loaded from cache (0 new TTS calls).")
+        for key in speeds:
+            if key not in missing_keys:
+                schedule(key)
+        if missing_indices:
+            tts_calls, sanity_warnings = synthesize_missing(
+                say_events, keys, missing_indices, tts, model_id, reference, exaggeration, cfg_weight,
+                batch_size, session, on_cached=schedule, profile=profile,
+            )
+        else:
+            print("All spoken lines loaded from cache (0 new TTS calls).")
+        print("Preparing audio clips...")
+    processed_hits = sum(future.result()[1] for future in clips.values())
+    print(f"Reused {processed_hits} processed clip(s).")
 
     # Assemble timeline
     chunks_dir = output_mp3.parent / f"{output_mp3.stem}_chunks"
@@ -683,11 +896,7 @@ def render_script(
             continue
 
         if isinstance(ev, SayEvent):
-            k = keys[say_idx]
-            cpath = CACHE_DIR / f"{k}.wav"
-            wav, sr = sf.read(cpath, dtype="float32")
-            if wav.ndim > 1:
-                wav = wav.mean(axis=-1).astype(np.float32)
+            stretched, sr, raw_dur, method_used = clips[keys[say_idx], ev.speed].result()[0]
 
             if sample_rate is None:
                 sample_rate = int(sr)
@@ -703,19 +912,6 @@ def render_script(
             if last_was_say and not last_was_pause:
                 timeline.append(np.zeros(int(round(sample_rate * line_gap)), dtype=np.float32))
 
-            trimmed = trim_silence(wav, sample_rate)
-            trimmed = apply_fades(trimmed, sample_rate, fade_ms=12.0)
-            raw_dur = len(trimmed) / float(sample_rate)
-
-            stretched, method_used = time_stretch(
-                trimmed,
-                sample_rate,
-                speed=ev.speed,
-                ffmpeg_bin=ffmpeg_bin,
-                use_ffmpeg_rubberband=use_ffmpeg_rb,
-                rubberband_cli=rubberband_cli,
-            )
-            stretched = apply_fades(stretched, sample_rate, fade_ms=12.0)
             final_dur = len(stretched) / float(sample_rate)
 
             timeline.append(stretched)
@@ -785,7 +981,13 @@ def render_script(
         )
 
     total_duration_s = len(final_audio) / float(sample_rate)
+    elapsed = time.monotonic() - started
     summary = {
+        "tts": tts,
+        "profile": profile,
+        "elapsed_s": round(elapsed, 2),
+        "real_time_factor": round(elapsed / total_duration_s, 4),
+        "processed_hits": processed_hits,
         "output_mp3": str(output_mp3),
         "output_flac": str(flac_path) if flac_path else None,
         "sample_rate": sample_rate,
@@ -801,16 +1003,18 @@ def render_script(
 
     print(
         f"Render complete: {output_mp3} | duration={total_duration_s:.2f}s | "
-        f"chunks={len(chunk_records)} | tts_calls={tts_calls} | cache_hits={summary['cache_hits']}"
+        f"chunks={len(chunk_records)} | tts_calls={tts_calls} | cache_hits={summary['cache_hits']} | "
+        f"elapsed={elapsed:.2f}s | RTF={summary['real_time_factor']}"
     )
     return summary
 
 
-def main() -> int:
+def main(argv: list[str] | None = None, session: SpeechSession | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Render a tagged hypnosis script to MP3/FLAC using Qwen3-TTS."
+        description="Render a tagged hypnosis script to MP3/FLAC using Qwen3-TTS or Chatterbox."
     )
-    parser.add_argument("script", type=Path, help="Path to tagged script file (.txt)")
+    parser.add_argument("script", type=Path, nargs="?", help="Path to tagged script file (.txt)")
+    parser.add_argument("--list-voices", action="store_true", help="List voice IDs for --tts and exit")
     parser.add_argument(
         "-o",
         "--output",
@@ -818,11 +1022,12 @@ def main() -> int:
         default=None,
         help="Output MP3 path (default: output/<script-name>.mp3)",
     )
-    parser.add_argument(
-        "--voice",
-        default=DEFAULT_VOICE,
-        help=f"Default TTS speaker (default: {DEFAULT_VOICE})",
-    )
+    parser.add_argument("--profile", choices=catalog.PROFILES, default="balanced")
+    parser.add_argument("--tts", choices=catalog.TTS, default="qwen3")
+    parser.add_argument("--voice", help="Speaker ID (defaults to serena for Qwen or builtin for Chatterbox)")
+    parser.add_argument("--batch-size", type=int, help="Override automatic Qwen batching (up to 12 lines by default)")
+    parser.add_argument("--exaggeration", type=float, default=0.5, help="Chatterbox expression (0.25–1)")
+    parser.add_argument("--cfg-weight", type=float, default=0.5, help="Chatterbox guidance (0.1–1)")
     parser.add_argument(
         "--model",
         default=DEFAULT_MODEL_ID,
@@ -888,7 +1093,24 @@ def main() -> int:
         action="store_true",
         help="Print per-chunk duration and speed table after rendering",
     )
-    args = parser.parse_args()
+    parser.add_argument("--cache-only", action="store_true", help="Mix existing audio without starting CUDA")
+    args = parser.parse_args(argv)
+
+    if args.cache_only and args.check:
+        parser.error("--check loads a verification model and cannot be used with --cache-only")
+    if args.list_voices:
+        for vid, (name, description) in catalog.voice_choices(args.tts).items():
+            print(f"{vid:<30} {name} - {description}")
+        return 0
+    if args.script is None:
+        parser.error("Provide a tagged script file or use --list-voices.")
+    if args.tts != "qwen3":
+        if args.model != DEFAULT_MODEL_ID:
+            parser.error("--model is only supported with --tts qwen3")
+        if not args.cache_only and Path(sys.executable) != catalog.CHATTERBOX_PYTHON:
+            if not catalog.chatterbox_installed(args.tts):
+                parser.error(f"Run .\\setup_models.ps1 -Model {args.tts} first.")
+            return subprocess.call([catalog.render_python(args.tts), "-u", __file__, *sys.argv[1:]])
 
     if not args.script.exists():
         print(f"ERROR: Script not found: {args.script}", file=sys.stderr)
@@ -901,6 +1123,13 @@ def main() -> int:
             script_path=args.script,
             output_mp3=output_mp3,
             model_id=args.model,
+            tts=args.tts,
+            exaggeration=args.exaggeration,
+            cfg_weight=args.cfg_weight,
+            batch_size=args.batch_size,
+            profile=args.profile,
+            session=session,
+            cache_only=args.cache_only,
             default_voice=args.voice,
             line_gap=args.line_gap,
             para_gap=args.para_gap,

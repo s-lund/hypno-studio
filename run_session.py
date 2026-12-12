@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -13,13 +13,51 @@ from pathlib import Path
 
 import requests
 
+import model_catalog as catalog
+
 PROJECT_ROOT = Path(__file__).resolve().parent
-START_LLM_PS1 = PROJECT_ROOT / "start_llm.ps1"
-LLAMA_SERVER_EXE = PROJECT_ROOT / "bin" / "llama" / "llama-server.exe"
-DEFAULT_MODEL_GGUF = PROJECT_ROOT / "models" / "gemma-4-31B-it-abliterated-Q4_K_M.gguf"
+LLAMA_SERVER_EXE = catalog.LLAMA_SERVER
+DEFAULT_CTX = 16384
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 OUTPUT_DIR = PROJECT_ROOT / "output"
 LOG_DIR = PROJECT_ROOT / "downloads" / "logs"
+TUNING_DIR = PROJECT_ROOT / "downloads" / "tuning"
+# Qwen deltas are CPU expert blocks. Gemma deltas are MiB reserved by llama.cpp.
+PLACEMENTS = {"qwen4": (0, 2, -1), "gemma4": (0, 640, -256)}
+
+
+def gpu_name() -> str:
+    try:
+        return subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            text=True, timeout=5,
+        ).splitlines()[0].strip()
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return ""
+
+
+def placement_delta(llm, vram, ctx, *, prefer_speed=False):
+    """Reuse a measured adjustment only on matching hardware and context."""
+    if not vram or ctx != DEFAULT_CTX:
+        return 0
+    try:
+        profile = json.loads((TUNING_DIR / f"{llm}.json").read_text(encoding="utf-8"))
+        delta = profile["offset"]
+        if (type(delta) is int and delta in PLACEMENTS[llm] and profile["total_mib"] == vram[1]
+                and profile["gpu"] and profile["gpu"] == gpu_name() and profile["ctx"] == ctx):
+            if prefer_speed:
+                # Respect the user's measured headroom, but skip the 3% tie-break.
+                candidates = [r for r in profile.get("results", [])
+                              if type(r["offset"]) is int and r["offset"] in PLACEMENTS[llm]
+                              and r["min_free_mib"] >= profile.get("reserve_mib", 1280)]
+                if candidates:
+                    delta = max(candidates, key=lambda r: r["tokens_s"])["offset"]
+            if delta < 0 and vram[1] - vram[0] < 11000:
+                return 0  # Keep the normal reserve when other apps are using substantial VRAM.
+            return delta
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return 0
 
 
 def query_vram_mib() -> tuple[int, int] | None:
@@ -56,7 +94,7 @@ def print_vram(label: str) -> tuple[int, int] | None:
 
 def is_server_healthy(base_url: str) -> bool:
     try:
-        r = requests.get(f"{base_url.rstrip('/')}/health", timeout=2)
+        r = requests.get(f"{base_url.rstrip('/')}/health", timeout=0.5)
         if r.status_code == 200:
             return True
     except requests.RequestException:
@@ -64,62 +102,81 @@ def is_server_healthy(base_url: str) -> bool:
     return False
 
 
-def read_ngl_from_start_script(default_ngl: int = 33) -> int:
-    if START_LLM_PS1.exists():
-        text = START_LLM_PS1.read_text(encoding="utf-8")
-        m = re.search(r"-ngl\s+(\d+)", text)
-        if m:
-            return int(m.group(1))
-    return default_ngl
+def identify_llm(base_url: str) -> str | None:
+    """Only reuse an external server if its advertised model matches our selection."""
+    try:
+        response = requests.get(f"{base_url.rstrip('/')}/v1/models", timeout=3)
+        response.raise_for_status()
+        ids = {Path(item["id"]).name for item in response.json()["data"]}
+        for key in catalog.LLMS:
+            if key in ids or catalog.llm_files(key)[0].name in ids:
+                return key
+    except (requests.RequestException, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def llama_command(
+    port: int, llm: catalog.LlmId = catalog.DEFAULT_LLM, ngl: int | None = None, ctx: int = DEFAULT_CTX,
+    *, offset: int | None = None, profile: catalog.Profile = "balanced",
+) -> list[str]:
+    files = catalog.llm_files(llm)
+    for path in (LLAMA_SERVER_EXE, *files):
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing {path}. See README.md for model setup.")
+    cmd = [
+        str(LLAMA_SERVER_EXE), "-m", str(files[0]), "--alias", llm,
+        "-c", str(ctx), "-np", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+        "--jinja", "--host", "127.0.0.1", "--port", str(port),
+    ]
+    vram = query_vram_mib() if ngl is None else None
+    if offset is None:
+        offset = placement_delta(llm, vram, ctx, prefer_speed=profile == "speed")
+    if profile == "background":
+        cmd.extend(["--prio", "-1", "--threads", str(max(1, (os.cpu_count() or 4) // 4))])
+        offset += 4 if llm == "qwen4" else 1536
+    if llm == "qwen4":
+        # llama.cpp b13146 cannot auto-fit with an explicit tensor override.
+        # Keep the 11.5 GB PLE table on the CPU. Reserve room for dense layers,
+        # KV, scratch and desktop use, then spend the rest on routed experts.
+        cmd.extend(["-ot", "per_layer_token_embd=CPU", "--fit", "off"])
+        if ngl is not None:
+            cmd.extend(["-ngl", str(ngl)])
+        else:
+            free = vram[1] - vram[0] if vram else 12 * 1024
+            # 40 active blocks. The last eight contain 562 MiB of experts
+            # each, earlier ones at most 464 MiB in this specific quant.
+            budget = free - 5500 - max(0, ctx - DEFAULT_CTX) // 16
+            on_gpu = min(8, max(0, budget // 562))
+            on_gpu += max(0, (budget - 8 * 562) // 464)
+            on_cpu = max(0, min(40, 40 - on_gpu + (offset if on_gpu else 0)))
+            cmd.extend(["-ngl", "all", "--n-cpu-moe", str(on_cpu)])
+    elif ngl is not None:
+        cmd.extend(["-ngl", str(ngl), "--fit", "off"])
+    else:
+        # WDDM can report more free memory to CUDA than is physically free.
+        # Reserve desktop usage as well as headroom for the CUDA runtime.
+        margin = max(1536, vram[0] + 384 + offset) if vram else 3328
+        cmd.extend(["--fit", "on", "--fit-target", str(margin)])
+    return cmd
 
 
 def start_llama_server(
-    port: int,
-    ngl: int | None = None,
-    ctx: int = 32768,
-    model_path: Path = DEFAULT_MODEL_GGUF,
+    port: int, ngl: int | None = None, ctx: int = DEFAULT_CTX, llm: catalog.LlmId = catalog.DEFAULT_LLM,
+    profile: catalog.Profile = "balanced",
 ) -> tuple[subprocess.Popen[bytes], Path]:
-    if not LLAMA_SERVER_EXE.exists():
-        raise FileNotFoundError(f"llama-server.exe not found at {LLAMA_SERVER_EXE}")
-    if not model_path.exists():
-        raise FileNotFoundError(f"GGUF model not found at {model_path}")
-
-    use_ngl = ngl if ngl is not None else read_ngl_from_start_script()
+    cmd = llama_command(port, llm, ngl, ctx, profile=profile)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = LOG_DIR / "llama-server.log"
-
-    cmd = [
-        str(LLAMA_SERVER_EXE),
-        "-m",
-        str(model_path),
-        "-c",
-        str(ctx),
-        "-ngl",
-        str(use_ngl),
-        "-fa",
-        "on",
-        "-ctk",
-        "q8_0",
-        "-ctv",
-        "q8_0",
-        "--jinja",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-    ]
-    print(f"Starting llama-server (-ngl {use_ngl}, -c {ctx}, port {port})...")
+    log_path = LOG_DIR / f"llama-{llm}-{port}.log"
+    print(f"Starting {catalog.LLMS[llm]} (GPU layers {ngl if ngl is not None else 'auto'}, context {ctx}, port {port})...")
     print(f"Server log: {log_path}")
     log_file = open(log_path, "wb")
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    proc = subprocess.Popen(
-        cmd,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        cwd=str(PROJECT_ROOT),
-        creationflags=creationflags,
-    )
-    proc._hypno_log_file = log_file  # type: ignore[attr-defined]
+    with log_file:
+        proc = subprocess.Popen(
+            cmd, stdout=log_file, stderr=subprocess.STDOUT,
+            cwd=str(PROJECT_ROOT), creationflags=creationflags,
+        )
     return proc, log_path
 
 
@@ -133,7 +190,7 @@ def wait_for_llama_server(
         if proc is not None and proc.poll() is not None:
             raise RuntimeError(
                 f"llama-server exited prematurely with code {proc.returncode}. "
-                f"Check {LOG_DIR / 'llama-server.log'}."
+                f"Check the server log in {LOG_DIR}."
             )
         if is_server_healthy(base_url):
             print(f"llama-server is healthy at {base_url}.")
@@ -142,11 +199,11 @@ def wait_for_llama_server(
     raise RuntimeError(f"Timed out waiting {timeout_s:.0f}s for llama-server at {base_url}.")
 
 
-def stop_llama_server(proc: subprocess.Popen[bytes] | None, kill_any_running: bool = True) -> None:
-    """Stop llama-server and confirm VRAM is released."""
+def stop_llama_server(proc: subprocess.Popen[bytes]) -> None:
+    """Only stop the child we own. Other apps may have their own llama-server."""
     before = print_vram("Before stopping llama-server")
 
-    if proc is not None and proc.poll() is None:
+    if proc.poll() is None:
         print(f"Stopping llama-server (PID {proc.pid})...")
         proc.terminate()
         try:
@@ -154,27 +211,6 @@ def stop_llama_server(proc: subprocess.Popen[bytes] | None, kill_any_running: bo
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=10)
-
-    if proc is not None:
-        lf = getattr(proc, "_hypno_log_file", None)
-        if lf is not None:
-            lf.close()
-
-    # Ensure no stray llama-server.exe remains in VRAM before TTS loads
-    if kill_any_running and os.name == "nt":
-        check = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq llama-server.exe", "/NH"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if "llama-server.exe" in check.stdout:
-            print("Stopping existing llama-server.exe process so VRAM is free for TTS...")
-            subprocess.run(
-                ["taskkill", "/IM", "llama-server.exe", "/F"],
-                capture_output=True,
-                check=False,
-            )
 
     # Wait briefly for WDDM/CUDA to reclaim VRAM and verify via nvidia-smi
     deadline = time.monotonic() + 15.0
@@ -185,7 +221,7 @@ def stop_llama_server(proc: subprocess.Popen[bytes] | None, kill_any_running: bo
         time.sleep(1.0)
         after = query_vram_mib()
 
-    print_vram("After stopping llama-server (ready for TTS)")
+    print_vram("After stopping llama-server")
 
 
 def run_stage(cmd: list[str], stage_name: str) -> None:
@@ -201,7 +237,7 @@ def main() -> int:
         description="Run the hypnosis audio pipeline end-to-end or by individual stage."
     )
     parser.add_argument(
-        "input_path",
+        "input_path", nargs="?",
         type=Path,
         help="Path to a session brief (.md) or an existing script (.txt when skipping generation)",
     )
@@ -216,6 +252,9 @@ def main() -> int:
     parser.add_argument("--skip-render", action="store_true", help="Skip TTS rendering stage")
 
     # LLM / generate options
+    parser.add_argument("--llm", choices=catalog.LLMS, default=catalog.DEFAULT_LLM)
+    parser.add_argument("--ctx", type=int, default=DEFAULT_CTX, help="Context window in tokens")
+    parser.add_argument("--serve", action="store_true", help="Run the selected text model in the foreground")
     parser.add_argument("--port", type=int, default=8080, help="llama-server port (default: 8080)")
     parser.add_argument("--ngl", type=int, default=None, help="Override GPU layers (-ngl)")
     parser.add_argument(
@@ -238,7 +277,11 @@ def main() -> int:
     parser.add_argument("-o", "--output", type=Path, default=None, help="Explicit output MP3 path")
 
     # Render options
-    parser.add_argument("--voice", default="serena", help="Default TTS speaker (default: serena)")
+    parser.add_argument("--profile", choices=catalog.PROFILES, default="balanced")
+    parser.add_argument("--tts", choices=catalog.TTS, default="qwen3")
+    parser.add_argument("--voice", help="Speaker ID for the selected speech model")
+    parser.add_argument("--exaggeration", type=float, default=0.5, help="Chatterbox expression (0.25–1)")
+    parser.add_argument("--cfg-weight", type=float, default=0.5, help="Chatterbox guidance (0.1–1)")
     parser.add_argument(
         "--bed",
         choices=["none", "pink", "binaural"],
@@ -255,6 +298,10 @@ def main() -> int:
 
     args = parser.parse_args()
 
+    if args.serve:
+        return subprocess.call(llama_command(args.port, args.llm, args.ngl, args.ctx, profile=args.profile))
+    if args.input_path is None:
+        parser.error("input_path is required unless using --serve")
     if not args.input_path.exists():
         print(f"ERROR: Input file not found: {args.input_path}", file=sys.stderr)
         return 1
@@ -282,11 +329,17 @@ def main() -> int:
 
     server_proc: subprocess.Popen[bytes] | None = None
     try:
+        server_running = (do_gen or do_render) and is_server_healthy(base_url)
+        cache_only = server_running and do_render and not do_gen and not args.check
+        if server_running and do_render and not cache_only:
+            raise RuntimeError(f"Stop the external server at {base_url} before running a session with speech.")
         if do_gen:
-            if is_server_healthy(base_url):
+            if server_running:
+                if identify_llm(base_url) != args.llm:
+                    raise RuntimeError(f"Stop the other model at {base_url} before selecting {args.llm}.")
                 print(f"Reusing already-running llama-server at {base_url}.")
             else:
-                server_proc, _ = start_llama_server(port=args.port, ngl=args.ngl)
+                server_proc, _ = start_llama_server(port=args.port, ngl=args.ngl, ctx=args.ctx, llm=args.llm, profile=args.profile)
                 wait_for_llama_server(base_url, server_proc)
                 print_vram("llama-server loaded")
 
@@ -317,20 +370,23 @@ def main() -> int:
 
         # Always stop llama-server BEFORE loading TTS into VRAM
         if do_render:
-            if server_proc is not None or is_server_healthy(base_url):
-                stop_llama_server(server_proc, kill_any_running=True)
+            if server_proc is not None:
+                stop_llama_server(server_proc)
                 server_proc = None
             else:
                 print_vram("Before TTS render")
 
             render_cmd = [
-                python_exe,
+                python_exe if cache_only else catalog.render_python(args.tts),
                 str(PROJECT_ROOT / "render.py"),
                 str(script_path),
                 "-o",
                 str(output_mp3),
                 "--voice",
-                args.voice,
+                args.voice or catalog.DEFAULT_VOICES[args.tts],
+                "--tts", args.tts, "--profile", args.profile,
+                "--exaggeration", str(args.exaggeration),
+                "--cfg-weight", str(args.cfg_weight),
                 "--bed",
                 args.bed,
                 "--beat",
@@ -340,6 +396,9 @@ def main() -> int:
                 "--para-gap",
                 str(args.para_gap),
             ]
+            if cache_only:
+                print("External model loaded. Only cached audio can be remixed until you stop the server.")
+                render_cmd.append("--cache-only")
             if args.reverb:
                 render_cmd.append("--reverb")
             if args.flac:
@@ -349,7 +408,7 @@ def main() -> int:
             if args.check:
                 render_cmd.append("--check")
 
-            run_stage(render_cmd, "Render Audio (Qwen3-TTS)")
+            run_stage(render_cmd, f"Render Audio ({catalog.TTS[args.tts]})")
             print(f"\nSession finished: {output_mp3}")
 
     except Exception as exc:
@@ -357,7 +416,7 @@ def main() -> int:
         return 1
     finally:
         if server_proc is not None and server_proc.poll() is None:
-            stop_llama_server(server_proc, kill_any_running=False)
+            stop_llama_server(server_proc)
 
     return 0
 

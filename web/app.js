@@ -4,14 +4,13 @@
   const state = {
     styles: [],
     selectedStyle: "classic",
-    voices: [],
-    selectedVoice: "serena",
-    defaultVoice: "serena",
-    playingVoiceId: null,
-    loadingSampleVoiceId: null,
-    savingDefaultVoiceId: null,
-    sampleObjectUrls: {},
-    sampleRequestSeq: 0,
+    llms: [],
+    ttsModels: [],
+    lastVoices: {},
+    loadingSample: false,
+    playing: false,
+    savingDefault: false,
+    canUnload: false,
     systemPromptLoaded: "",
     systemPromptStyle: "classic",
     systemPromptVariant: "full",
@@ -79,7 +78,25 @@
     lintBanner: document.getElementById("lint-banner"),
     scriptInput: document.getElementById("script-input"),
 
-    voiceGrid: document.getElementById("voice-grid"),
+    profile: document.getElementById("profile"),
+    llm: document.getElementById("llm-model"),
+    llmQuant: document.getElementById("llm-quant"),
+    llmHint: document.getElementById("llm-hint"),
+    tts: document.getElementById("tts-model"),
+    ttsHint: document.getElementById("tts-hint"),
+    voice: document.getElementById("voice-select"),
+    voiceDesc: document.getElementById("voice-description"),
+    voiceHelp: document.getElementById("voice-help"),
+    preview: document.getElementById("preview-voice"),
+    previewLabel: document.getElementById("preview-label"),
+    previewIcon: document.getElementById("preview-icon"),
+    defaultVoice: document.getElementById("default-voice"),
+    chatterboxControls: document.getElementById("chatterbox-controls"),
+    exaggeration: document.getElementById("exaggeration"),
+    cfg: document.getElementById("cfg-weight"),
+    importVoice: document.getElementById("import-voice"),
+    referenceFile: document.getElementById("reference-file"),
+    undo: document.getElementById("undo-generation"),
     outputDir: document.getElementById("output-dir"),
     browseFolderBtn: document.getElementById("browse-folder-btn"),
     outputFilename: document.getElementById("output-filename"),
@@ -143,52 +160,68 @@
     const text = els.scriptInput.value || "";
     let lines = 0;
     let words = 0;
-    let pauses = 0;
-    const tagRe = /^\[(style:|pause\s|speed\s|voice\s)/i;
-    const pauseRe = /^\[\s*pause\s+(\d+(?:\.\d+)?)\s*\]$/i;
+    let est = 0;
+    let speed = 1;
+    let afterSpeech = false;
+    const lineGap = Number(els.optLineGap.value || 0.6);
+    const paraGap = Number(els.optParaGap.value || 1.2);
     for (const raw of text.split(/\r?\n/)) {
       const ln = raw.trim();
-      if (!ln || ln.startsWith("#")) continue;
-      const pm = ln.match(pauseRe);
-      if (pm) {
-        pauses += Math.min(10, Math.max(0.5, parseFloat(pm[1])));
+      if (!ln) {
+        if (afterSpeech) est += paraGap;
+        afterSpeech = false;
         continue;
       }
-      if (tagRe.test(ln)) continue;
+      if (ln.startsWith("#") || /^\[\s*(style\s*:|voice\s)/i.test(ln)) continue;
+      const tag = ln.match(/^\[\s*(pause|speed)\s+(\d+(?:\.\d+)?)\s*\]$/i);
+      if (tag) {
+        if (tag[1].toLowerCase() === "pause") {
+          est += Math.min(10, Math.max(0.5, Number(tag[2])));
+          afterSpeech = false;
+        } else {
+          speed = Math.min(1, Math.max(0.6, Number(tag[2])));
+        }
+        continue;
+      }
+      const count = ln.split(/\s+/).length;
+      est += count * 0.55 / speed + (afterSpeech ? lineGap : 0);
+      afterSpeech = true;
       lines += 1;
-      words += ln.split(/\s+/).filter(Boolean).length;
+      words += count;
     }
-    const est = words * 0.55 + pauses + Math.max(0, lines - 1) * 0.6;
     els.scriptStats.textContent = `${lines} spoken line${lines === 1 ? "" : "s"} · ${words} words · ${formatDuration(est)}`;
   }
 
-  function updateVramAndLlm(vram, llmRunning) {
+  function updateVramAndLlm(vram, running, loadedId, managed, speechId, parkedId) {
+    const meter = document.getElementById("vram-meter");
+    meter.hidden = !vram;
     if (vram) {
-      const usedGb = (vram.used_mib / 1024).toFixed(1);
-      const totalGb = (vram.total_mib / 1024).toFixed(1);
-      els.vramPill.textContent = `VRAM: ${usedGb} / ${totalGb} GB`;
-      els.vramPill.className = "pill";
+      meter.value = 100 * vram.used_mib / vram.total_mib;
+      els.vramPill.textContent = `VRAM ${(vram.used_mib / 1024).toFixed(1)} / ${(vram.total_mib / 1024).toFixed(1)} GB`;
     } else {
-      els.vramPill.textContent = "VRAM: n/a";
-      els.vramPill.className = "pill";
+      els.vramPill.textContent = "VRAM unavailable";
     }
-
-    if (llmRunning) {
-      els.llmPill.textContent = "LLM: Loaded";
-      els.llmPill.className = "pill pill-ok";
-    } else {
-      els.llmPill.textContent = "LLM: Idle";
-      els.llmPill.className = "pill";
-    }
-    els.stopLlmBtn.disabled = !llmRunning || state.busy;
+    const model = state.llms.find(m => m.id === loadedId);
+    const speech = state.ttsModels.find(m => m.id === speechId);
+    const name = speech?.name || model?.name || (running ? "External model" : null);
+    const parked = state.ttsModels.find(m => m.id === parkedId);
+    els.llmPill.textContent = [name && name + " loaded", parked && parked.name + " in RAM"]
+      .filter(Boolean).join(" · ") || "No model loaded";
+    els.llmPill.classList.toggle("loaded", Boolean(name || parked));
+    state.canUnload = Boolean(speech || parked) || (running && managed);
+    updateControls();
   }
 
   function setBusy(isBusy) {
     state.busy = isBusy;
-    els.generateBtn.disabled = isBusy;
-    els.renderBtn.disabled = isBusy;
+    if (isBusy) stopSamplePlayback();
+    updateControls();
     els.lintBtn.disabled = isBusy;
-    els.stopLlmBtn.disabled = isBusy || !els.llmPill.classList.contains("pill-ok");
+    els.scriptSelect.disabled = isBusy;
+    els.scriptInput.readOnly = isBusy;
+    els.undo.disabled = isBusy;
+    els.saveScriptBtn.disabled = isBusy;
+    for (const button of document.querySelectorAll("[data-tag]")) button.disabled = isBusy;
     els.cancelJobBtn.classList.toggle("hidden", !isBusy);
     els.activitySpinner.classList.toggle("hidden", !isBusy);
   }
@@ -218,208 +251,224 @@
     els.activityLog.textContent = "";
   }
 
-  function stopSamplePlayback(rerender = true) {
-    state.sampleRequestSeq += 1;
-    sampleAudio.pause();
-    sampleAudio.currentTime = 0;
-    const changed = state.playingVoiceId !== null || state.loadingSampleVoiceId !== null;
-    state.playingVoiceId = null;
-    state.loadingSampleVoiceId = null;
-    if (rerender && changed) {
-      renderVoiceCards();
+  function selectedEngine() {
+    return state.ttsModels.find(model => model.id === els.tts.value);
+  }
+
+  function selectedVoice() {
+    return selectedEngine()?.voices.find(voice => voice.id === els.voice.value);
+  }
+
+  function remember(key, value) {
+    try { localStorage.setItem("hypno_" + key, value); } catch { /* Optional preference */ }
+  }
+
+  function populateModels(select, models, init) {
+    let choice = select.value;
+    if (init) {
+      try { choice = localStorage.getItem("hypno_" + select.id); } catch { /* Use default */ }
+    }
+    select.replaceChildren(...models.map(m => new Option(m.name + (m.ready ? "" : " · Setup needed"), m.id)));
+    if (select === els.llm && !models.some(m => m.id === choice && m.ready) && init) {
+      choice = state.defaultLlm;
+    }
+    if (models.some(m => m.id === choice)) select.value = choice;
+  }
+
+  function updateControls() {
+    const llm = state.llms.find(m => m.id === els.llm.value);
+    const engine = selectedEngine();
+    const waiting = state.busy || state.loadingSample || state.savingDefault;
+    els.generateBtn.disabled = waiting || !llm?.ready;
+    els.renderBtn.disabled = waiting || !engine?.ready || !selectedVoice();
+    els.stopLlmBtn.disabled = waiting || !state.canUnload;
+    els.preview.disabled = waiting || !engine?.ready;
+    els.defaultVoice.disabled = waiting;
+    for (const control of [els.profile, els.llm, els.tts, els.voice, els.exaggeration, els.cfg, els.importVoice]) {
+      control.disabled = waiting;
     }
   }
 
-  sampleAudio.addEventListener("ended", () => {
-    state.playingVoiceId = null;
-    renderVoiceCards();
-  });
+  function updateModels() {
+    const model = state.llms.find(m => m.id === els.llm.value);
+    const engine = selectedEngine();
+    if (!model || !engine) return;
+    els.llmQuant.textContent = model.quant;
+    els.llmHint.classList.toggle("hidden", model.ready);
+    els.llmHint.textContent = !state.serverInstalled
+      ? "Install llama-server in bin/llama. See README.md."
+      : model.id === "qwen4"
+        ? "Run .\\setup_models.ps1 -Model qwen4 in PowerShell, then refresh."
+        : "Install the local Gemma GGUF. See README.md.";
+    els.ttsHint.classList.toggle("hidden", engine.ready);
+    const chatterbox = engine.id !== "qwen3";
+    els.ttsHint.textContent = chatterbox
+      ? `Run .\\setup_models.ps1 -Model ${engine.id} in PowerShell, then refresh.`
+      : "Install Qwen3-TTS in the main environment. See README.md.";
+    els.importVoice.classList.toggle("hidden", !chatterbox);
+    els.chatterboxControls.classList.toggle("hidden", engine.id !== "chatterbox");
+    for (const el of document.querySelectorAll("[data-qwen-only]")) el.classList.toggle("hidden", chatterbox);
+    els.voiceHelp.textContent = engine.id === "turbo"
+      ? "Ignores style and voice tags. Use a WAV you have permission to use. It must be longer than 5 seconds and at most 30 seconds."
+      : chatterbox
+      ? "Ignores style and voice tags. Use a 3–30 second WAV you have permission to use."
+      : "Voice tags override this speaker from that point in the script.";
+    els.voice.replaceChildren(...engine.voices.map(v => new Option(v.name, v.id)));
+    const voice = engine.voices.find(v => v.id === state.lastVoices[engine.id])
+      || engine.voices.find(v => v.is_default) || engine.voices[0];
+    els.voice.value = voice.id;
+    updateVoice();
+  }
 
-  sampleAudio.addEventListener("error", () => {
-    if (state.playingVoiceId !== null) {
-      state.playingVoiceId = null;
-      renderVoiceCards();
-      showToast("Failed to play voice sample.", "error");
+  function updateVoice() {
+    const voice = selectedVoice();
+    if (!voice) return;
+    state.lastVoices[els.tts.value] = voice.id;
+    els.voiceDesc.textContent = voice.description;
+    if (els.tts.value === "qwen3") {
+      const tag = document.getElementById("voice-tag");
+      tag.dataset.tag = `[voice ${voice.id}]`;
+      tag.title = "Switch to " + voice.name + " at the cursor";
+      document.getElementById("voice-example").textContent = tag.dataset.tag;
     }
-  });
+    els.defaultVoice.innerHTML = (voice.is_default ? ICONS.starFilled : ICONS.starOutline)
+      + (voice.is_default ? "Default" : "Set default");
+    els.defaultVoice.setAttribute("aria-pressed", String(voice.is_default));
+    els.defaultVoice.title = "Default voice for " + selectedEngine().name;
+    els.previewIcon.innerHTML = state.loadingSample ? '<span class="spinner"></span>'
+        : state.playing ? ICONS.stop : ICONS.play;
+    els.previewLabel.textContent = state.loadingSample ? "Preparing…" : state.playing ? "Stop" : "Preview";
+    els.preview.title = "Play a local sample. Preparing a new sample unloads the text model.";
+    els.preview.setAttribute("aria-label", els.previewLabel.textContent + " " + voice.name);
+    els.preview.classList.toggle("playing", state.playing);
+    updateControls();
+  }
 
-  async function toggleVoiceSample(voice) {
-    if (state.playingVoiceId === voice.id || state.loadingSampleVoiceId === voice.id) {
-      stopSamplePlayback(true);
-      return;
-    }
-
-    // Stop any existing sample or main audio playback before starting the new sample
+  function stopSamplePlayback() {
     sampleAudio.pause();
     sampleAudio.currentTime = 0;
-    if (!els.audioPlayer.paused) {
-      els.audioPlayer.pause();
+    state.playing = false;
+    updateVoice();
+  }
+
+  // A decorative waveform doubles as the preview's playback indicator.
+  const wave = document.getElementById("wave");
+  for (let i = 0; i < 44; i++) {
+    const bar = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    const scale = 0.5 + 0.5 * Math.sin(i * 0.53 - 1.1);
+    const h = 2 + scale * (6 + 8 * Math.cos(i * 2.44) ** 2);
+    bar.setAttribute("d", `M${2 + 3.92 * i} ${18 - h}v${2 * h}`);
+    wave.appendChild(bar);
+  }
+  sampleAudio.addEventListener("timeupdate", () => {
+    const place = sampleAudio.currentTime / sampleAudio.duration;
+    [...wave.children].forEach((bar, i) => bar.classList.toggle("elapsed", i / wave.children.length < place));
+  });
+  sampleAudio.addEventListener("ended", stopSamplePlayback);
+
+  function speechSettings() {
+    const settings = {tts: els.tts.value, profile: els.profile.value};
+    if (els.tts.value === "chatterbox") {
+      settings.exaggeration = Number(els.exaggeration.value);
+      settings.cfg_weight = Number(els.cfg.value);
     }
+    return settings;
+  }
 
-    const reqId = ++state.sampleRequestSeq;
-    state.playingVoiceId = null;
-
+  els.preview.addEventListener("click", async () => {
+    if (state.playing) return stopSamplePlayback();
+    els.audioPlayer.pause();
+    const voice = selectedVoice();
+    const url = new URL(voice.sample_url, location.href);
+    url.search = new URLSearchParams(speechSettings());
+    state.loadingSample = true;
+    updateVoice();
     try {
-      let objectUrl = state.sampleObjectUrls[voice.id];
-      if (!objectUrl) {
-        state.loadingSampleVoiceId = voice.id;
-        renderVoiceCards();
-        const sampleUrl = voice.sample_url || `/api/voices/${encodeURIComponent(voice.id)}/sample`;
-        const resp = await fetch(sampleUrl);
-        if (!resp.ok) {
-          const data = await resp.json().catch(() => ({}));
-          throw new Error(data.detail || `Sample request failed (${resp.status})`);
-        }
-        const blob = await resp.blob();
-        objectUrl = URL.createObjectURL(blob);
-        state.sampleObjectUrls[voice.id] = objectUrl;
-        voice.sample_ready = true;
-      }
-
-      if (reqId !== state.sampleRequestSeq) {
-        return;
-      }
-
-      state.loadingSampleVoiceId = null;
-      state.playingVoiceId = voice.id;
-      sampleAudio.src = objectUrl;
-      sampleAudio.currentTime = 0;
-      renderVoiceCards();
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error((await resp.json()).detail || "Preview failed.");
+      if (sampleAudio.src) URL.revokeObjectURL(sampleAudio.src);
+      sampleAudio.src = URL.createObjectURL(await resp.blob());
+      state.playing = true;
       await sampleAudio.play();
     } catch (err) {
-      if (reqId !== state.sampleRequestSeq) {
-        return;
-      }
-      state.loadingSampleVoiceId = null;
-      state.playingVoiceId = null;
-      renderVoiceCards();
-      showToast(`Voice sample failed: ${err.message}`, "error");
-    }
-  }
-
-  async function setDefaultVoice(voice) {
-    if (voice.id === state.defaultVoice) {
-      if (state.selectedVoice !== voice.id) {
-        state.selectedVoice = voice.id;
-        renderVoiceCards();
-      }
-      return;
-    }
-
-    state.savingDefaultVoiceId = voice.id;
-    renderVoiceCards();
-    try {
-      const res = await apiFetch("/api/voices/default", {
-        method: "PUT",
-        body: JSON.stringify({ voice: voice.id }),
-      });
-      state.defaultVoice = res.default_voice || voice.id;
-      state.selectedVoice = state.defaultVoice;
-      if (Array.isArray(res.female_voices)) {
-        state.voices = res.female_voices;
-      }
-      showToast(`${voice.name} set as default voice.`);
-    } catch (err) {
-      showToast(`Could not set default voice: ${err.message}`, "error");
+      state.playing = false;
+      showToast(err.message, "error");
     } finally {
-      state.savingDefaultVoiceId = null;
-      renderVoiceCards();
+      state.loadingSample = false;
+      updateVoice();
+      refreshStatus();
     }
+  });
+
+  els.defaultVoice.addEventListener("click", async () => {
+    const voice = selectedVoice();
+    if (voice.is_default) return;
+    state.savingDefault = true;
+    updateControls();
+    try {
+      const data = await apiFetch("/api/voices/default", {
+        method: "PUT", body: JSON.stringify({tts: els.tts.value, voice: voice.id}),
+      });
+      selectedEngine().voices = data.voices;
+      updateModels();
+      showToast(voice.name + " is now the default for " + selectedEngine().name + ".");
+    } catch (err) { showToast(err.message, "error"); }
+    finally { state.savingDefault = false; updateControls(); }
+  });
+
+  els.importVoice.addEventListener("click", () => els.referenceFile.click());
+  els.referenceFile.addEventListener("change", async () => {
+    const file = els.referenceFile.files[0];
+    if (!file) return;
+    els.referenceFile.value = "";
+    if (file.size > 12 * 1024 * 1024) return showToast("Choose a WAV under 12 MiB.", "error");
+    stopSamplePlayback();
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const engine = els.tts.value;
+      const resp = await fetch("/api/voices/reference?tts=" + encodeURIComponent(engine), {method: "POST", body: form});
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Could not import reference.");
+      for (const model of state.ttsModels) {
+        if (data.by_engine[model.id]) model.voices = data.by_engine[model.id];
+      }
+      state.lastVoices[engine] = data.id;
+      updateModels();
+      showToast("Voice saved locally.");
+    } catch (err) { showToast(err.message, "error"); }
+  });
+
+  const profileHints = {
+    balanced: "Adapts to available GPU memory.",
+    speed: "Keeps GPU buffers ready between renders.",
+    background: "Leaves more room for other apps.",
+  };
+  function updateProfile() {
+    document.getElementById("profile-help").textContent = profileHints[els.profile.value];
   }
+  try {
+    const saved = localStorage.getItem("hypno_profile");
+    if (Object.hasOwn(profileHints, saved)) els.profile.value = saved;
+  } catch { /* Optional preference */ }
+  updateProfile();
+  els.profile.addEventListener("change", () => {
+    remember("profile", els.profile.value);
+    updateProfile();
+  });
 
-  function renderVoiceCards(voices = state.voices) {
-    state.voices = voices;
-    els.voiceGrid.innerHTML = "";
-    voices.forEach((v) => {
-      const isSelected = v.id === state.selectedVoice;
-      const isDefault = v.id === state.defaultVoice;
-      const isPlaying = v.id === state.playingVoiceId;
-      const isLoadingSample = v.id === state.loadingSampleVoiceId;
-      const isSavingDefault = v.id === state.savingDefaultVoiceId;
-
-      const card = document.createElement("div");
-      card.className = `voice-card${isSelected ? " selected" : ""}`;
-      card.setAttribute("role", "radio");
-      card.setAttribute("tabindex", "0");
-      card.setAttribute("aria-checked", isSelected ? "true" : "false");
-      card.setAttribute("aria-label", `${v.name} — ${v.description}`);
-      card.dataset.voiceId = v.id;
-
-      const sampleLabel = isLoadingSample
-        ? (v.sample_ready ? "Loading…" : "Generating…")
-        : (isPlaying ? "Stop" : "Sample");
-      const sampleIcon = isLoadingSample
-        ? '<span class="spinner-xs" aria-hidden="true"></span>'
-        : (isPlaying ? ICONS.stop : ICONS.play);
-      const sampleBtnClass = `voice-action-btn voice-sample-btn${isPlaying ? " playing" : ""}${isLoadingSample ? " loading" : ""}`;
-
-      const defaultLabel = isSavingDefault
-        ? "Saving…"
-        : (isDefault ? "Default" : "Set default");
-      const defaultIcon = isDefault ? ICONS.starFilled : ICONS.starOutline;
-      const defaultBtnClass = `voice-action-btn voice-default-btn${isDefault ? " is-default" : ""}`;
-
-      card.innerHTML = `
-        <div class="voice-card-body">
-          <div class="voice-card-name">
-            <span>${escapeHtml(v.name)}</span>
-            <span class="voice-check" aria-hidden="true">${isSelected ? "●" : ""}</span>
-          </div>
-          <div class="voice-card-desc">${escapeHtml(v.description)}</div>
-        </div>
-        <div class="voice-card-actions">
-          <button
-            type="button"
-            class="${sampleBtnClass}"
-            data-action="sample"
-            aria-label="${isPlaying ? `Stop ${escapeHtml(v.name)} sample` : `Play ${escapeHtml(v.name)} voice sample`}"
-            title="${isPlaying ? "Stop voice sample" : `Listen to a sample of ${escapeHtml(v.name)}`}"
-          >
-            ${sampleIcon}
-            <span>${sampleLabel}</span>
-          </button>
-          <button
-            type="button"
-            class="${defaultBtnClass}"
-            data-action="default"
-            aria-pressed="${isDefault ? "true" : "false"}"
-            ${isSavingDefault ? "disabled" : ""}
-            title="${isDefault ? `${escapeHtml(v.name)} is the default voice` : `Mark ${escapeHtml(v.name)} as the default voice`}"
-          >
-            ${defaultIcon}
-            <span>${defaultLabel}</span>
-          </button>
-        </div>
-      `;
-
-      const selectThisVoice = () => {
-        if (state.selectedVoice !== v.id) {
-          state.selectedVoice = v.id;
-          renderVoiceCards();
-        }
-      };
-
-      card.addEventListener("click", selectThisVoice);
-      card.addEventListener("keydown", (e) => {
-        if (e.target === card && (e.key === "Enter" || e.key === " ")) {
-          e.preventDefault();
-          selectThisVoice();
-        }
-      });
-
-      const sampleBtn = card.querySelector('[data-action="sample"]');
-      sampleBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        toggleVoiceSample(v);
-      });
-
-      const defaultBtn = card.querySelector('[data-action="default"]');
-      defaultBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        setDefaultVoice(v);
-      });
-
-      els.voiceGrid.appendChild(card);
+  for (const select of [els.tts, els.llm]) {
+    select.addEventListener("change", () => {
+      if (select === els.tts) stopSamplePlayback();
+      remember(select.id, select.value);
+      updateModels();
+    });
+  }
+  els.voice.addEventListener("change", stopSamplePlayback);
+  for (const slider of [els.exaggeration, els.cfg]) {
+    slider.addEventListener("input", () => {
+      document.querySelector(`output[for="${slider.id}"]`).textContent = Number(slider.value).toFixed(2);
+      stopSamplePlayback();
     });
   }
 
@@ -647,40 +696,16 @@
 
   function renderStyleCards(styles = state.styles) {
     state.styles = styles;
-    els.styleGrid.innerHTML = "";
-    styles.forEach((s) => {
-      const isSelected = s.id === state.selectedStyle;
-      const card = document.createElement("div");
-      card.className = `style-card${isSelected ? " selected" : ""}`;
-      card.setAttribute("role", "radio");
-      card.setAttribute("tabindex", "0");
-      card.setAttribute("aria-checked", isSelected ? "true" : "false");
-      card.setAttribute("aria-label", `${s.name} — ${s.subtitle}`);
-      card.title = s.description || s.subtitle;
-      card.dataset.styleId = s.id;
-
-      card.innerHTML = `
-        <div class="style-card-name">
-          <span>${escapeHtml(s.name)}</span>
-          <span class="style-check" aria-hidden="true">${isSelected ? "●" : ""}</span>
-        </div>
-        <div class="style-card-desc">${escapeHtml(s.subtitle)}</div>
-      `;
-
-      const selectThisStyle = async () => {
-        await selectSessionStyle(s.id);
-      };
-
-      card.addEventListener("click", selectThisStyle);
-      card.addEventListener("keydown", (e) => {
-        if (e.target === card && (e.key === "Enter" || e.key === " ")) {
-          e.preventDefault();
-          selectThisStyle();
-        }
-      });
-
-      els.styleGrid.appendChild(card);
-    });
+    const names = {classic: "Trance", mantra: "Mantra", identity: "Identity"};
+    els.styleGrid.replaceChildren(...styles.map(style => {
+      const button = document.createElement("button");
+      button.textContent = names[style.id] || style.name;
+      button.title = style.name;
+      button.setAttribute("aria-pressed", String(style.id === state.selectedStyle));
+      button.addEventListener("click", () => selectSessionStyle(style.id));
+      return button;
+    }));
+    document.getElementById("style-help").textContent = getStyleMeta(state.selectedStyle)?.subtitle || "";
   }
 
   function updateSysPromptDirty() {
@@ -707,13 +732,23 @@
   async function refreshStatus(initDefaults = false) {
     try {
       const status = await apiFetch("/api/status");
-      updateVramAndLlm(status.vram, status.llm_running);
+      state.llms = status.llms;
+      state.defaultLlm = status.default_llm;
+      state.serverInstalled = status.server_installed;
+      state.ttsModels = status.tts_models;
+      populateModels(els.llm, state.llms, initDefaults);
+      populateModels(els.tts, state.ttsModels, initDefaults);
+      updateModels();
+      updateVramAndLlm(status.vram, status.llm_running, status.loaded_llm, status.llm_managed, status.loaded_tts, status.parked_tts);
+      clearTimeout(state.idleCheck);
+      if ((status.loaded_tts || status.parked_tts) && status.tts_expires_in != null) {
+        state.idleCheck = setTimeout(() => {
+          if (!state.busy && !state.loadingSample) refreshStatus();
+        }, 1000 * status.tts_expires_in + 750);
+      }
       populateSavedPrompts(status.saved_prompts || []);
       populateSelect(els.briefSelect, status.briefs || [], "Load brief…");
       populateSelect(els.scriptSelect, status.scripts || [], "Load script…");
-      if (status.default_voice) {
-        state.defaultVoice = status.default_voice;
-      }
       if (Array.isArray(status.session_styles) && status.session_styles.length) {
         if (initDefaults) {
           let storedStyle = null;
@@ -738,10 +773,6 @@
         if (!els.outputDir.value.trim()) {
           els.outputDir.value = status.default_output_dir || "";
         }
-        state.selectedVoice = state.defaultVoice;
-        renderVoiceCards(status.female_voices || []);
-      } else if (Array.isArray(status.female_voices) && status.female_voices.length) {
-        renderVoiceCards(status.female_voices);
       }
     } catch (err) {
       showToast(`Status check failed: ${err.message}`, "error");
@@ -759,6 +790,9 @@
 
     es.addEventListener("status", (e) => {
       const data = JSON.parse(e.data);
+      if ("vram" in data) {
+        updateVramAndLlm(data.vram, Boolean(data.loaded_llm), data.loaded_llm, data.llm_managed, data.loaded_tts, data.parked_tts);
+      }
       if (data.stage) showActivity(data.stage, data.progress ?? null, "running");
       if (data.log) appendLog(data.log);
       if (handlers.onStatus) handlers.onStatus(data);
@@ -837,8 +871,9 @@
     try {
       els.stopLlmBtn.disabled = true;
       const res = await apiFetch("/api/llm/stop", { method: "POST" });
+      clearTimeout(state.idleCheck);
       updateVramAndLlm(res.vram, res.llm_running);
-      showToast("Stopped llama-server and freed VRAM.");
+      showToast("Model unloaded.");
     } catch (err) {
       showToast(err.message, "error");
       refreshStatus(false);
@@ -1066,7 +1101,9 @@
     }
   });
 
-  els.scriptInput.addEventListener("input", updateScriptStatsLocal);
+  for (const input of [els.scriptInput, els.optLineGap, els.optParaGap]) {
+    input.addEventListener("input", updateScriptStatsLocal);
+  }
 
   els.lintBtn.addEventListener("click", async () => {
     const script = els.scriptInput.value;
@@ -1118,14 +1155,18 @@
     }
     if (!systemPrompt) {
       showToast("System prompt cannot be empty.", "error");
+      document.getElementById("writing-options").open = true;
       els.sysPromptInput.focus();
       return;
     }
 
     clearLog();
     els.lintBanner.classList.add("hidden");
-    els.scriptInput.value = "";
-    updateScriptStatsLocal();
+    if (els.scriptInput.value.trim()) {
+      state.previousScript = els.scriptInput.value;
+      els.undo.classList.remove("hidden");
+    }
+    let started = false;
     setBusy(true);
     showActivity("Starting script generation…", null, "running");
 
@@ -1136,6 +1177,8 @@
         body: JSON.stringify({
           prompt,
           system_prompt: systemPrompt,
+          llm: els.llm.value,
+          profile: els.profile.value,
           style: state.selectedStyle,
           mode: els.promptMode.value,
           max_tokens: maxTokens,
@@ -1147,6 +1190,8 @@
 
       subscribeJob(job_id, {
         onToken(piece) {
+          if (!started) els.scriptInput.value = "";
+          started = true;
           els.scriptInput.value += piece;
           els.scriptInput.scrollTop = els.scriptInput.scrollHeight;
           updateScriptStatsLocal();
@@ -1156,6 +1201,7 @@
           updateScriptStatsLocal();
         },
         onReplaceStream(text) {
+          started = true;
           els.scriptInput.value = text;
           els.scriptInput.scrollTop = els.scriptInput.scrollHeight;
           updateScriptStatsLocal();
@@ -1166,7 +1212,7 @@
           if (result.lint && result.lint.applied) {
             showLintBanner(result.lint);
           }
-          showActivity("Script ready — review or edit below, then click Create MP3.", 1, "done");
+          showActivity("Script ready. Review the text and choose a voice.", 1, "done");
           showToast(`Script generated (${result.mode_used} mode).`);
         },
       });
@@ -1221,14 +1267,15 @@
           script,
           output_dir: outputDir,
           filename,
-          voice: state.selectedVoice,
+          ...speechSettings(),
+          voice: els.voice.value,
           auto_lint: els.renderAutoLint.checked,
           reverb: els.optReverb.checked,
           bed: els.optBed.value,
           beat_hz: parseFloat(els.optBeat.value) || 6.0,
           bed_db: parseFloat(els.optBedDb.value) || -24.0,
-          line_gap: parseFloat(els.optLineGap.value) || 0.6,
-          para_gap: parseFloat(els.optParaGap.value) || 1.2,
+          line_gap: Number(els.optLineGap.value || 0.6),
+          para_gap: Number(els.optParaGap.value || 1.2),
           export_flac: els.optFlac.checked,
         }),
       });
@@ -1262,7 +1309,7 @@
   });
 
   els.audioPlayer.addEventListener("play", () => {
-    stopSamplePlayback(true);
+    stopSamplePlayback();
   });
 
   els.openFolderBtn.addEventListener("click", async () => {
@@ -1275,6 +1322,23 @@
     } catch (err) {
       showToast(err.message, "error");
     }
+  });
+
+  for (const button of document.querySelectorAll("[data-tag]")) {
+    button.addEventListener("click", () => {
+      const editor = els.scriptInput;
+      const pos = editor.selectionStart;
+      const prefix = pos && editor.value[pos - 1] !== "\n" ? "\n" : "";
+      editor.setRangeText(prefix + button.dataset.tag + "\n", pos, pos, "end");
+      editor.focus();
+      updateScriptStatsLocal();
+    });
+  }
+  els.undo.addEventListener("click", () => {
+    els.scriptInput.value = state.previousScript;
+    els.undo.classList.add("hidden");
+    els.lintBanner.classList.add("hidden");
+    updateScriptStatsLocal();
   });
 
   // --- Initial Boot ---

@@ -1,0 +1,4 @@
+# Reuse the studio's Blackwell-compatible Windows CUDA 13 wheels in the uv cache.
+# Chatterbox 0.1.7 would otherwise install the pre-Blackwell torch 2.6 build.
+torch==2.14.1+cu130
+torchaudio==2.11.0+cu130

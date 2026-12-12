@@ -10,6 +10,8 @@ from pathlib import Path
 
 from num2words import num2words
 
+from model_catalog import QWEN_VOICES
+
 DEFAULT_STYLE = "[style: Speak softly and slowly, calm and soothing.]"
 DEFAULT_SPEED = "[speed 0.9]"
 
@@ -18,17 +20,7 @@ SPEED_MIN, SPEED_MAX = 0.6, 1.0
 MAX_WORDS_PER_LINE = 25
 MAX_CONSECUTIVE_REPEATS = 3
 
-VALID_SPEAKERS = {
-    "aiden",
-    "dylan",
-    "eric",
-    "ono_anna",
-    "ryan",
-    "serena",
-    "sohee",
-    "uncle_fu",
-    "vivian",
-}
+VALID_SPEAKERS = frozenset(QWEN_VOICES)
 
 # Match any bracketed token [...]
 BRACKET_RE = re.compile(r"\[[^\]]+\]")

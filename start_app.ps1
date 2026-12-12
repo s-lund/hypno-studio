@@ -1,6 +1,8 @@
 param(
     [int]$Port = 7860,
     [int]$LlmPort = 8080,
+    [ValidateRange(0, 86400)]
+    [int]$TtsIdleSeconds = 300,
     [switch]$NoBrowser
 )
 
@@ -13,7 +15,7 @@ if (-not (Test-Path $PythonExe)) {
     throw "Virtual environment python not found at $PythonExe"
 }
 
-$argsList = @($AppPy, "--port", "$Port", "--llm-port", "$LlmPort")
+$argsList = @($AppPy, "--port", "$Port", "--llm-port", "$LlmPort", "--tts-idle-seconds", "$TtsIdleSeconds")
 if ($NoBrowser) {
     $argsList += "--no-browser"
 }

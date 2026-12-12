@@ -19,12 +19,13 @@ import webbrowser
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Literal
 
 import requests
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -32,6 +33,8 @@ from pydantic import BaseModel, Field
 import generate as gen_mod
 import lint as lint_mod
 import run_session as session_mod
+import model_catalog as catalog
+from speech_worker import SpeechWorker
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 WEB_DIR = PROJECT_ROOT / "web"
@@ -42,7 +45,6 @@ SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 VOICE_SAMPLES_DIR = PROJECT_ROOT / "cache" / "voice_samples"
 SETTINGS_PATH = PROJECT_ROOT / "studio_settings.json"
-DEFAULT_VOICE_ID = "serena"
 VOICE_SAMPLE_STYLE = "Speak softly and slowly, calm and soothing."
 
 DEFAULT_SESSION_STYLE = "classic"
@@ -50,23 +52,23 @@ SESSION_STYLES: list[dict[str, str]] = [
     {
         "id": "classic",
         "name": "Classic Trance",
-        "subtitle": "Induction, deepener, suggestions & emergence",
-        "description": "Traditional guided hypnosis arc with progressive relaxation, deepener, direct suggestions, reinforcement, and emergence.",
-        "placeholder": "Describe a topic, mood or setting for your session.",
+        "subtitle": "Guided relaxation, suggestions and a gentle return.",
+        "description": "Classic Trance",
+        "placeholder": "Describe a mood, setting or goal. For example, guide me along a quiet beach at sunset and help me let go of the day.",
     },
     {
         "id": "mantra",
         "name": "Mantra & Affirmations",
-        "subtitle": "Subconscious framing & paced repetition",
-        "description": "Focuses on framing how deliberate repetition reshapes the listener's subconscious over time, with short mantras and pauses to repeat.",
-        "placeholder": "Describe a topic, mood or setting for your session.",
+        "subtitle": "Repeat short affirmations with pauses between them.",
+        "description": "Mantra & Affirmations",
+        "placeholder": "What would you like to practice? For example, give me three simple mantras for staying calm before a presentation.",
     },
     {
         "id": "identity",
         "name": "Identity Imprint",
-        "subtitle": "Direct 'you are' identity statements",
-        "description": "Reverses the mantra approach: no listener repetition. Directly defines the listener in second person ('you are...') to illustrate the requested qualities.",
-        "placeholder": "Describe a topic, mood or setting for your session.",
+        "subtitle": "Listen to direct “you are” statements without repeating.",
+        "description": "Identity Imprint",
+        "placeholder": "Describe the traits you want to reinforce. For example, remind me that I am patient, focused and ready to listen.",
     },
 ]
 SESSION_STYLE_IDS: set[str] = {s["id"] for s in SESSION_STYLES}
@@ -96,101 +98,121 @@ def system_prompt_key(style: str, variant: str) -> str:
         )
     return norm_variant if norm_style == "classic" else f"{norm_style}_{norm_variant}"
 
-FEMALE_VOICES: list[dict[str, str]] = [
-    {
-        "id": "serena",
-        "name": "Serena",
-        "description": "Warm, gentle young female voice",
-        "sample_text": "Hello, I am Serena. Take a slow, gentle breath in, and let your shoulders soften into calm.",
-    },
-    {
-        "id": "vivian",
-        "name": "Vivian",
-        "description": "Bright, slightly edgy young female voice",
-        "sample_text": "Hello, I am Vivian. Take a slow, gentle breath in, and let your shoulders soften into calm.",
-    },
-    {
-        "id": "sohee",
-        "name": "Sohee",
-        "description": "Warm female voice with rich emotion",
-        "sample_text": "Hello, I am Sohee. Take a slow, gentle breath in, and let your shoulders soften into calm.",
-    },
-    {
-        "id": "ono_anna",
-        "name": "Ono Anna",
-        "description": "Playful female voice with a light, nimble timbre",
-        "sample_text": "Hello, I am Ono Anna. Take a slow, gentle breath in, and let your shoulders soften into calm.",
-    },
-]
-FEMALE_VOICE_IDS: set[str] = {v["id"] for v in FEMALE_VOICES}
-FEMALE_VOICES_BY_ID: dict[str, dict[str, str]] = {v["id"]: v for v in FEMALE_VOICES}
-_SETTINGS_LOCK = threading.Lock()
+_SETTINGS_LOCK = threading.RLock()
 
 
 def load_studio_settings() -> dict[str, Any]:
-    """Load persisted studio settings from disk, falling back cleanly to defaults."""
     with _SETTINGS_LOCK:
-        if not SETTINGS_PATH.is_file():
-            return {"default_voice": DEFAULT_VOICE_ID}
         try:
             data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
         except (OSError, json.JSONDecodeError):
-            return {"default_voice": DEFAULT_VOICE_ID}
-        if not isinstance(data, dict):
-            return {"default_voice": DEFAULT_VOICE_ID}
-        voice = str(data.get("default_voice", "")).strip().lower()
-        if voice not in FEMALE_VOICE_IDS:
-            voice = DEFAULT_VOICE_ID
-        data["default_voice"] = voice
-        return data
+            return {}
 
 
-def save_studio_settings(settings: dict[str, Any]) -> None:
-    """Persist studio settings atomically to SETTINGS_PATH."""
+def voice_setting(engine: catalog.TtsId) -> str:
+    # Preserve the existing default in studio_settings.json.
+    return "default_voice" if engine == "qwen3" else f"{engine}_voice"
+
+
+def get_default_voice(engine: catalog.TtsId = "qwen3") -> str:
+    voice = str(load_studio_settings().get(voice_setting(engine), "")).strip().lower()
+    return voice if voice in catalog.voice_choices(engine) else catalog.DEFAULT_VOICES[engine]
+
+
+def validate_voice(engine: catalog.TtsId, voice: str) -> str:
+    normalized = voice.strip().lower()
+    if normalized not in catalog.voice_choices(engine):
+        raise HTTPException(400, f"Unsupported voice '{voice}' for {catalog.TTS[engine]}.")
+    return normalized
+
+
+def set_default_voice(voice_id: str, engine: catalog.TtsId = "qwen3") -> str:
+    normalized = validate_voice(engine, voice_id)
     with _SETTINGS_LOCK:
+        settings = load_studio_settings()
+        settings[voice_setting(engine)] = normalized
         SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = SETTINGS_PATH.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
         tmp_path.replace(SETTINGS_PATH)
-
-
-def get_default_voice() -> str:
-    return str(load_studio_settings().get("default_voice", DEFAULT_VOICE_ID))
-
-
-def set_default_voice(voice_id: str) -> str:
-    normalized = voice_id.strip().lower()
-    if normalized not in FEMALE_VOICE_IDS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported voice '{voice_id}'. Allowed female voices: {', '.join(sorted(FEMALE_VOICE_IDS))}.",
-        )
-    settings = load_studio_settings()
-    settings["default_voice"] = normalized
-    save_studio_settings(settings)
     return normalized
 
 
-def voice_sample_path(voice_id: str) -> Path:
+def voice_sample_path(voice_id: str, engine: catalog.TtsId = "qwen3",
+                      exaggeration: float = 0.5, cfg_weight: float = 0.5) -> Path:
+    if engine == "turbo":
+        return VOICE_SAMPLES_DIR / engine / f"{voice_id}.mp3"
+    if engine == "chatterbox":
+        return VOICE_SAMPLES_DIR / engine / f"{voice_id}_{exaggeration}_{cfg_weight}.mp3"
     return VOICE_SAMPLES_DIR / f"{voice_id}.mp3"
 
 
-def build_voices_payload() -> list[dict[str, Any]]:
-    default_voice = get_default_voice()
-    payload: list[dict[str, Any]] = []
-    for v in FEMALE_VOICES:
-        vid = v["id"]
-        payload.append(
+def build_voices_payload(engine: catalog.TtsId = "qwen3") -> list[dict[str, Any]]:
+    default_voice = get_default_voice(engine)
+    return [
+        {
+            "id": vid, "name": name, "description": desc, "is_default": vid == default_voice,
+            "sample_ready": voice_sample_path(vid, engine).is_file(),
+            "sample_url": f"/api/voices/{vid}/sample" + (f"?tts={engine}" if engine != "qwen3" else ""),
+        }
+        for vid, (name, desc) in catalog.voice_choices(engine).items()
+    ]
+
+
+def legacy_voices(voices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [v for v in voices if v["id"] in {"serena", "vivian", "sohee", "ono_anna"}]
+
+
+def model_options() -> dict[str, Any]:
+    return {
+        "llms": [
             {
-                "id": vid,
-                "name": v["name"],
-                "description": v["description"],
-                "is_default": vid == default_voice,
-                "sample_ready": voice_sample_path(vid).is_file(),
-                "sample_url": f"/api/voices/{vid}/sample",
+                "id": key, "name": name,
+                "ready": catalog.LLAMA_SERVER.is_file() and all(path.is_file() for path in catalog.llm_files(key)),
+                "quant": "UD-Q4_K_M" if key == "qwen4" else "Q4_K_M",
             }
-        )
-    return payload
+            for key, name in catalog.LLMS.items()
+        ],
+        "tts_models": [
+            {
+                "id": key, "name": name, "voices": build_voices_payload(key),
+                "ready": (find_spec("qwen_tts") is not None if key == "qwen3"
+                          else catalog.chatterbox_installed(key) and not catalog.missing_chatterbox_files(key)),
+            }
+            for key, name in catalog.TTS.items()
+        ],
+    }
+
+
+def save_reference(data: bytes, filename: str, tts: catalog.TtsId = "chatterbox") -> str:
+    import io
+    import soundfile as sf
+
+    try:
+        info = sf.info(io.BytesIO(data))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(400, "Choose a valid WAV recording.") from exc
+    if (info.format not in {"WAV", "WAVEX"} or info.channels not in (1, 2)
+            or not 8000 <= info.samplerate <= 96000 or not 3 <= info.duration <= 30):
+        raise HTTPException(400, "Choose a mono or stereo WAV lasting 3–30 seconds at 8–96 kHz.")
+    if tts == "turbo" and info.duration <= 5:
+        raise HTTPException(400, "Turbo needs a WAV longer than 5 seconds and up to 30 seconds.")
+    stem = re.sub(r"[^\w -]", "", Path(filename).stem).strip()[:60] or "Voice"
+    if Path(stem).is_reserved():
+        stem = f"Voice {stem}"
+    catalog.VOICE_DIR.mkdir(exist_ok=True)
+    voice_id = catalog.reference_id(data)
+    if voice_id in catalog.reference_voices():
+        return voice_id
+    target = catalog.VOICE_DIR / f"{stem}.wav"
+    try:
+        with target.open("xb") as f:
+            f.write(data)
+    except FileExistsError as exc:
+        raise HTTPException(409, "That voice name is taken. Rename your WAV before importing it.") from exc
+    return voice_id
+
 
 INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 RENDER_TOTAL_RE = re.compile(r"\|\s*(\d+)\s+cached,\s*(\d+)\s+to synthesize")
@@ -385,7 +407,7 @@ def resolve_safe_child(directory: Path, filename: str) -> Path:
 def strip_thought_tags(text: str) -> str:
     text = re.sub(r"<\|thought\|>.*?<\|/thought\|>", "", text, flags=re.DOTALL)
     text = re.sub(r"<thought>.*?</thought>", "", text, flags=re.DOTALL)
-    return text.strip()
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
 def stream_chat_completion(
@@ -410,7 +432,7 @@ def stream_chat_completion(
         **gen_mod.SAMPLING_PARAMS,
     }
     if not enable_thinking:
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        payload["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
 
     t0 = time.monotonic()
     collected: list[str] = []
@@ -517,12 +539,14 @@ class JobState:
 class PipelineManager:
     """Owns llama-server lifecycle, active job coordination, and rendered MP3 registry."""
 
-    def __init__(self, llm_port: int = 8080, ngl: int | None = None) -> None:
+    def __init__(self, llm_port: int = 8080, ngl: int | None = None, tts_idle_seconds: int = 300) -> None:
+        self.speech = SpeechWorker(tts_idle_seconds)
+        self._llama_profile = "balanced"
         self.llm_port = llm_port
         self.ngl = ngl
         self.llm_base_url = f"http://127.0.0.1:{llm_port}"
-        self._lock = threading.Lock()
-        self._sample_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._sampling = False
         self._llama_proc: subprocess.Popen[bytes] | None = None
         self._active_job_id: str | None = None
         self._jobs: dict[str, JobState] = {}
@@ -537,6 +561,10 @@ class PipelineManager:
 
     def is_llm_running(self) -> bool:
         return session_mod.is_server_healthy(self.llm_base_url)
+
+    def owns_llm(self) -> bool:
+        with self._lock:
+            return self._llama_proc is not None and self._llama_proc.poll() is None
 
     def get_active_job(self) -> JobState | None:
         with self._lock:
@@ -564,6 +592,8 @@ class PipelineManager:
 
     def _acquire_job(self, kind: Literal["generate", "render"]) -> JobState:
         with self._lock:
+            if self._sampling:
+                raise HTTPException(409, "Wait for the voice preview to finish generating.")
             if self._active_job_id is not None:
                 cur = self._jobs.get(self._active_job_id)
                 if cur is not None and cur.status == "running":
@@ -581,41 +611,55 @@ class PipelineManager:
             if self._active_job_id == job.id:
                 self._active_job_id = None
 
-    def ensure_llama_running(self, job: JobState) -> None:
+    def ensure_llama_running(self, job: JobState, llm: catalog.LlmId = catalog.DEFAULT_LLM,
+                             profile: catalog.Profile = "balanced") -> None:
+        if profile == "background":
+            self.speech.stop()
+        else:
+            self.speech.park()
+        name = catalog.LLMS[llm]
         if self.is_llm_running():
-            job.stage = "Connected to running llama-server"
-            job.emit("status", {"stage": job.stage, "log": f"Reusing llama-server at {self.llm_base_url}."})
-            return
+            if (session_mod.identify_llm(self.llm_base_url) == llm
+                    and (not self.owns_llm() or self._llama_profile == profile)):
+                job.stage = f"Using loaded {name}"
+                job.emit("status", {"stage": job.stage})
+                return
+            self.stop_llama()
+        elif self._llama_proc is not None:
+            self.stop_llama()
 
-        job.stage = "Starting llama-server and loading Gemma 4 into VRAM..."
-        job.emit("status", {"stage": job.stage, "log": "Starting llama-server (this can take ~15-40s on first run)..."})
-        proc, log_path = session_mod.start_llama_server(port=self.llm_port, ngl=self.ngl)
+        job.stage = f"Loading {name} into GPU and system memory…"
+        job.emit("status", {"stage": job.stage})
+        proc, log_path = session_mod.start_llama_server(port=self.llm_port, ngl=self.ngl, llm=llm, profile=profile)
         with self._lock:
             self._llama_proc = proc
+            self._llama_profile = profile
 
-        deadline = time.monotonic() + 240.0
-        while time.monotonic() < deadline:
-            if job.cancel_event.is_set():
-                self.stop_llama(kill_any_running=False)
-                raise InterruptedError("Generation cancelled while loading llama-server.")
-            if proc.poll() is not None:
-                raise RuntimeError(
-                    f"llama-server exited prematurely (code {proc.returncode}). Check {log_path}."
-                )
-            if self.is_llm_running():
-                job.stage = "llama-server ready"
-                job.emit("status", {"stage": job.stage, "log": "llama-server is ready."})
-                return
-            time.sleep(1.5)
+        try:
+            deadline = time.monotonic() + 240.0
+            while time.monotonic() < deadline:
+                if job.cancel_event.is_set():
+                    raise InterruptedError("Generation cancelled while loading the text model.")
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Could not load {name}. Check {log_path}.")
+                if self.is_llm_running() and session_mod.identify_llm(self.llm_base_url) == llm:
+                    job.stage = f"{name} ready"
+                    job.emit("status", {"stage": job.stage})
+                    return
+                time.sleep(1.0)
+            raise RuntimeError(f"Timed out loading {name}. Check {log_path}.")
+        except Exception:
+            self.stop_llama()
+            raise
 
-        raise RuntimeError(f"Timed out waiting for llama-server at {self.llm_base_url}.")
-
-    def stop_llama(self, kill_any_running: bool = True) -> dict[str, int] | None:
+    def stop_llama(self) -> dict[str, int] | None:
         with self._lock:
             proc = self._llama_proc
             self._llama_proc = None
-        if proc is not None or (kill_any_running and self.is_llm_running()):
-            session_mod.stop_llama_server(proc, kill_any_running=kill_any_running)
+        if proc is not None and proc.poll() is None:
+            session_mod.stop_llama_server(proc)
+        elif self.is_llm_running():
+            raise HTTPException(409, f"Stop the external server at {self.llm_base_url} first. Studio can only unload its own model.")
         return self.get_vram()
 
     def start_generate_job(self, req: GenerateRequest) -> JobState:
@@ -626,7 +670,9 @@ class PipelineManager:
 
     def _run_generate(self, job: JobState, req: GenerateRequest) -> None:
         try:
-            self.ensure_llama_running(job)
+            self.ensure_llama_running(job, req.llm, req.profile)
+            job.emit("status", {"vram": self.get_vram(), "loaded_llm": req.llm, "llm_managed": self.owns_llm(),
+                                "parked_tts": self.speech.engine if self.speech.parked else None})
             length_key, _ = gen_mod.resolve_length_preset(
                 length=req.length,
                 max_tokens=req.max_tokens,
@@ -680,6 +726,7 @@ class PipelineManager:
             job.finish(
                 "done",
                 result={
+                    "llm": req.llm,
                     "script": final_script,
                     "mode_used": "brief" if brief is not None else "freeform",
                     "length_used": length_key,
@@ -710,7 +757,7 @@ class PipelineManager:
             "status",
             {
                 "stage": job.stage,
-                "log": f"Streaming response from Gemma 4 ({preset['label'].lower()} freeform{chain_note}, target ~{preset['target_words']} words)...",
+                "log": f"Streaming response from {catalog.LLMS[req.llm]} ({preset['label'].lower()} freeform{chain_note}, target ~{preset['target_words']} words)...",
             },
         )
 
@@ -927,82 +974,65 @@ class PipelineManager:
 
         return "\n\n".join(t.strip() for _, t in generated)
 
-    def ensure_voice_sample(self, voice_id: str) -> Path:
-        """Return the cached sample MP3 for voice_id, synthesizing it on-demand if missing."""
-        vid = voice_id.strip().lower()
-        if vid not in FEMALE_VOICE_IDS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported voice '{voice_id}'. Allowed female voices: {', '.join(sorted(FEMALE_VOICE_IDS))}.",
-            )
-        target = voice_sample_path(vid)
+    def _speech_lines(self, tts, voice, exaggeration, cfg_weight, script, output, options, job=None, profile="balanced"):
+        import render
+
+        args = [str(script), "-o", str(output), "--tts", tts, "--voice", voice,
+                "--exaggeration", str(exaggeration), "--cfg-weight", str(cfg_weight), "--profile", profile, *options]
+        if render.all_cached(script, tts, voice, exaggeration, cfg_weight):
+            # Do not evict either model just to change timing or the mix.
+            # The child rechecks the cache before it can touch CUDA.
+            yield from SpeechWorker(0).run(sys.executable, tts, [*args, "--cache-only"], job)
+            return
+        python = catalog.render_python(tts)
+        if self._llama_proc is not None or self.is_llm_running():
+            if job:
+                job.stage = "Unloading text model for speech…"
+                job.emit("status", {"stage": job.stage})
+            vram = self.stop_llama()
+            if job:
+                job.emit("status", {"vram": vram, "loaded_llm": None})
+        if job and job.cancel_event.is_set():
+            raise InterruptedError("Render cancelled.")
+        try:
+            yield from self.speech.run(python, tts, args, job)
+        finally:
+            if profile == "background":
+                self.speech.stop()
+
+    def ensure_voice_sample(self, vid: str, tts: catalog.TtsId = "qwen3",
+                            exaggeration: float = 0.5, cfg_weight: float = 0.5,
+                            profile: catalog.Profile = "balanced") -> Path:
+        vid = validate_voice(tts, vid)
+        target = voice_sample_path(vid, tts, exaggeration, cfg_weight)
         if target.is_file():
             return target
 
-        with self._sample_lock:
-            if target.is_file():
-                return target
-
-            active = self.get_active_job()
-            if active is not None:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Cannot generate a voice sample while a {active.kind} job is running.",
-                )
-
-            if self._llama_proc is not None or self.is_llm_running():
-                self.stop_llama(kill_any_running=True)
-
-            VOICE_SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
-            voice_meta = FEMALE_VOICES_BY_ID[vid]
-            sample_script = f"[style: {VOICE_SAMPLE_STYLE}]\n{voice_meta['sample_text']}\n"
-
-            with tempfile.TemporaryDirectory(prefix=f"hypno_sample_{vid}_") as tmpdir:
-                tmp_script = Path(tmpdir) / f"{vid}_sample.txt"
-                tmp_mp3 = Path(tmpdir) / f"{vid}.mp3"
-                tmp_script.write_text(sample_script, encoding="utf-8")
-
-                cmd = [
-                    sys.executable,
-                    "-u",
-                    str(PROJECT_ROOT / "render.py"),
-                    str(tmp_script),
-                    "-o",
-                    str(tmp_mp3),
-                    "--voice",
-                    vid,
-                    "--bed",
-                    "none",
-                ]
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    cwd=str(PROJECT_ROOT),
-                    check=False,
-                    timeout=300,
-                )
-                if proc.returncode != 0 or not tmp_mp3.is_file():
-                    tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-6:]
-                    detail = "\n".join(tail) or f"render.py exited with code {proc.returncode}"
-                    raise RuntimeError(f"Failed to generate voice sample for '{vid}': {detail}")
-
+        # Reserve the same GPU as generate/render, including the time spent unloading the LLM.
+        with self._lock:
+            if self._sampling or self.get_active_job() is not None:
+                raise HTTPException(409, "Wait for the current job before generating a new sample.")
+            self._sampling = True
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            intro = f"Hello, I am {catalog.QWEN_VOICES[vid][0]}. " if tts == "qwen3" else ""
+            text = intro + "Take a slow, gentle breath in, and let your shoulders soften into calm."
+            with tempfile.TemporaryDirectory(prefix="hypno_sample_") as tmpdir:
+                script = Path(tmpdir) / "preview.txt"
+                mp3 = Path(tmpdir) / "preview.mp3"
+                script.write_text(f"[style: {VOICE_SAMPLE_STYLE}]\n{text}\n", encoding="utf-8")
+                for _ in self._speech_lines(tts, vid, exaggeration, cfg_weight, script, mp3, [], profile=profile):
+                    pass
                 final_tmp = target.with_suffix(".tmp.mp3")
-                final_tmp.write_bytes(tmp_mp3.read_bytes())
+                final_tmp.write_bytes(mp3.read_bytes())
                 final_tmp.replace(target)
-
             return target
+        finally:
+            with self._lock:
+                self._sampling = False
 
     def start_render_job(self, req: RenderRequest) -> JobState:
-        voice = (req.voice or "").strip().lower() or get_default_voice()
-        if voice not in FEMALE_VOICE_IDS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported voice '{req.voice}'. Allowed female voices: {', '.join(sorted(FEMALE_VOICE_IDS))}.",
-            )
-        req.voice = voice
+        req.voice = validate_voice(req.tts, (req.voice or "").strip() or get_default_voice(req.tts))
         job = self._acquire_job("render")
         thread = threading.Thread(target=self._run_render, args=(job, req), daemon=True)
         thread.start()
@@ -1010,6 +1040,7 @@ class PipelineManager:
 
     def _run_render(self, job: JobState, req: RenderRequest) -> None:
         try:
+            engine = catalog.TTS[req.tts]
             script_text = req.script.strip()
             if not script_text:
                 raise ValueError("Script is empty. Generate or enter a script before rendering.")
@@ -1041,33 +1072,8 @@ class PipelineManager:
             script_path = (SCRIPTS_DIR / f"{output_mp3.stem}.txt").resolve()
             script_path.write_text(script_text.rstrip() + "\n", encoding="utf-8")
 
-            # Critical VRAM handoff: stop llama-server before loading Qwen3-TTS
-            if self._llama_proc is not None or self.is_llm_running():
-                job.stage = "Stopping llama-server to free VRAM for TTS..."
-                job.emit("status", {"stage": job.stage, "log": "Stopping llama-server to release GPU VRAM..."})
-                vram_after = self.stop_llama(kill_any_running=True)
-                if vram_after:
-                    job.emit(
-                        "status",
-                        {
-                            "stage": "VRAM freed, launching Qwen3-TTS...",
-                            "log": f"VRAM after stopping LLM: {vram_after['used_mib']} / {vram_after['total_mib']} MiB used.",
-                        },
-                    )
-
-            if job.cancel_event.is_set():
-                raise InterruptedError("Render cancelled by user.")
-
-            voice = (req.voice or get_default_voice()).strip().lower()
+            voice = req.voice or get_default_voice(req.tts)
             cmd = [
-                sys.executable,
-                "-u",
-                str(PROJECT_ROOT / "render.py"),
-                str(script_path),
-                "-o",
-                str(output_mp3),
-                "--voice",
-                voice,
                 "--bed",
                 req.bed,
                 "--beat",
@@ -1084,44 +1090,20 @@ class PipelineManager:
             if req.export_flac:
                 cmd.append("--flac")
 
-            job.stage = f"Rendering MP3 ({voice})..."
+            job.stage = f"Rendering MP3 with {engine}..."
             job.progress = 0.02
             job.emit(
                 "status",
                 {
                     "stage": job.stage,
                     "progress": job.progress,
-                    "log": f"Starting Qwen3-TTS render -> {output_mp3}",
+                    "log": f"Starting {engine} render -> {output_mp3}",
                 },
             )
 
-            env = os.environ.copy()
-            env["PYTHONUNBUFFERED"] = "1"
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                cwd=str(PROJECT_ROOT),
-                env=env,
-            )
-            with job.lock:
-                job.subprocess = proc
-
             to_synthesize: int | None = None
-            last_lines: list[str] = []
-
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip()
-                if not line:
-                    continue
-                last_lines.append(line)
-                if len(last_lines) > 25:
-                    last_lines.pop(0)
-
+            for line in self._speech_lines(req.tts, voice, req.exaggeration, req.cfg_weight,
+                                           script_path, output_mp3, cmd, job, req.profile):
                 m_tot = RENDER_TOTAL_RE.search(line)
                 if m_tot:
                     to_synthesize = int(m_tot.group(2))
@@ -1134,8 +1116,15 @@ class PipelineManager:
                     job.progress = min(0.85, 0.1 + 0.75 * (done_calls / float(to_synthesize)))
                     job.stage = f"Synthesizing speech ({min(done_calls, to_synthesize)}/{to_synthesize})..."
                 elif "Loading TTS model" in line:
-                    job.stage = "Loading Qwen3-TTS onto GPU..."
+                    job.stage = f"Loading {engine} onto GPU..."
                     job.progress = 0.06
+                elif "TTS model loaded in" in line or "Reusing TTS model" in line:
+                    job.stage = f"Synthesizing speech with {engine}..."
+                    job.progress = 0.1
+                    job.emit("status", {"vram": self.get_vram(), "loaded_tts": req.tts})
+                elif "Preparing audio clips" in line:
+                    job.stage = "Adjusting timing and pauses..."
+                    job.progress = 0.86
                 elif "Applying light vocal reverb" in line:
                     job.stage = "Applying vocal reverb..."
                     job.progress = 0.88
@@ -1148,15 +1137,8 @@ class PipelineManager:
 
                 job.emit("status", {"stage": job.stage, "progress": job.progress, "log": line})
 
-            return_code = proc.wait()
-            with job.lock:
-                job.subprocess = None
-
             if job.cancel_event.is_set():
                 raise InterruptedError("Render cancelled by user.")
-            if return_code != 0:
-                tail = "\n".join(last_lines[-8:])
-                raise RuntimeError(f"render.py exited with code {return_code}.\n{tail}")
             if not output_mp3.exists():
                 raise RuntimeError(f"Render finished but MP3 was not found at {output_mp3}.")
 
@@ -1174,6 +1156,7 @@ class PipelineManager:
                     "script": script_text,
                     "audio_url": f"/api/audio/{audio_token}",
                     "file_size_bytes": file_size,
+                    "tts": req.tts,
                     "voice": voice,
                     "lint": lint_info,
                     "vram": self.get_vram(),
@@ -1202,8 +1185,9 @@ class PipelineManager:
         return True
 
     def shutdown(self) -> None:
+        self.speech.stop(shutdown=True)
         if self._llama_proc is not None and self._llama_proc.poll() is None:
-            self.stop_llama(kill_any_running=False)
+            self.stop_llama()
 
 
 # --- Pydantic Request Schemas ---
@@ -1216,6 +1200,8 @@ class SaveSystemPromptRequest(BaseModel):
 
 
 class GenerateRequest(BaseModel):
+    profile: catalog.Profile = "balanced"
+    llm: catalog.LlmId = catalog.DEFAULT_LLM
     prompt: str = Field(..., min_length=1)
     system_prompt: str = Field(..., min_length=1)
     style: Literal["classic", "mantra", "identity"] = "classic"
@@ -1254,10 +1240,15 @@ class OpenFolderRequest(BaseModel):
 
 
 class SetDefaultVoiceRequest(BaseModel):
+    tts: catalog.TtsId = "qwen3"
     voice: str = Field(..., min_length=1)
 
 
 class RenderRequest(BaseModel):
+    profile: catalog.Profile = "balanced"
+    tts: catalog.TtsId = "qwen3"
+    exaggeration: float = Field(default=0.5, ge=0.25, le=1)
+    cfg_weight: float = Field(default=0.5, ge=0.1, le=1)
     script: str = Field(..., min_length=1)
     output_dir: str = str(DEFAULT_OUTPUT_DIR)
     filename: str = Field(..., min_length=1)
@@ -1316,9 +1307,20 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
     @application.get("/api/status")
     def api_status() -> dict[str, Any]:
         active = mgr.get_active_job()
+        options = model_options()
+        running = mgr.is_llm_running()
         return {
+            **options,
+            "loaded_llm": session_mod.identify_llm(mgr.llm_base_url) if running else None,
+            "llm_managed": mgr.owns_llm(),
+            "loaded_tts": None if mgr.speech.parked else mgr.speech.engine,
+            "parked_tts": mgr.speech.engine if mgr.speech.parked else None,
+            "tts_idle_seconds": mgr.speech.idle_seconds,
+            "tts_expires_in": mgr.speech.expires_in,
+            "default_llm": catalog.DEFAULT_LLM,
+            "server_installed": catalog.LLAMA_SERVER.is_file(),
             "vram": mgr.get_vram(),
-            "llm_running": mgr.is_llm_running(),
+            "llm_running": running,
             "llm_url": mgr.llm_base_url,
             "active_job": (
                 {
@@ -1333,7 +1335,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             ),
             "default_output_dir": str(DEFAULT_OUTPUT_DIR),
             "default_voice": get_default_voice(),
-            "female_voices": build_voices_payload(),
+            "female_voices": legacy_voices(options["tts_models"][0]["voices"]),
             "default_style": DEFAULT_SESSION_STYLE,
             "session_styles": SESSION_STYLES,
             "saved_prompts": list_saved_prompts(),
@@ -1343,34 +1345,32 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.put("/api/voices/default")
     def api_set_default_voice(req: SetDefaultVoiceRequest) -> dict[str, Any]:
-        default_voice = set_default_voice(req.voice)
-        return {
-            "default_voice": default_voice,
-            "female_voices": build_voices_payload(),
-        }
+        default_voice = set_default_voice(req.voice, req.tts)
+        voices = build_voices_payload(req.tts)
+        return {"default_voice": default_voice, "voices": voices, "female_voices": legacy_voices(voices)}
+
+    @application.post("/api/voices/reference")
+    def api_upload_reference(file: UploadFile, tts: Literal["chatterbox", "turbo"] = "chatterbox") -> dict[str, Any]:
+        data = file.file.read(catalog.MAX_REFERENCE_BYTES + 1)
+        if len(data) > catalog.MAX_REFERENCE_BYTES:
+            raise HTTPException(413, "Choose a WAV under 12 MiB.")
+        vid = save_reference(data, file.filename or "Voice.wav", tts)
+        choices = {engine: build_voices_payload(engine) for engine in ("chatterbox", "turbo")}
+        return {"id": vid, "voices": choices[tts], "by_engine": choices}
 
     @application.get("/api/voices/{voice_id}/sample")
-    async def api_voice_sample(voice_id: str) -> FileResponse:
-        vid = voice_id.strip().lower()
-        if vid not in FEMALE_VOICE_IDS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported voice '{voice_id}'. Allowed female voices: {', '.join(sorted(FEMALE_VOICE_IDS))}.",
-            )
-        cached = voice_sample_path(vid)
-        if not cached.is_file():
-            try:
-                cached = await asyncio.to_thread(mgr.ensure_voice_sample, vid)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return FileResponse(
-            cached,
-            media_type="audio/mpeg",
-            filename=f"{vid}_sample.mp3",
-            headers={"Cache-Control": "no-cache"},
-        )
+    def api_voice_sample(
+        voice_id: str, tts: catalog.TtsId = "qwen3", profile: catalog.Profile = "balanced",
+        exaggeration: float = Query(0.5, ge=0.25, le=1),
+        cfg_weight: float = Query(0.5, ge=0.1, le=1),
+    ) -> FileResponse:
+        try:
+            cached = mgr.ensure_voice_sample(voice_id, tts, exaggeration, cfg_weight, profile)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return FileResponse(cached, media_type="audio/mpeg", headers={"Cache-Control": "no-cache"})
 
     @application.get("/api/system-prompt")
     def api_get_system_prompt(
@@ -1578,14 +1578,14 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.post("/api/llm/stop")
     def api_stop_llm() -> dict[str, Any]:
-        active = mgr.get_active_job()
-        if active is not None and active.kind == "generate":
-            raise HTTPException(
-                status_code=409,
-                detail="Cannot stop llama-server while text generation is running. Cancel the job first.",
-            )
-        vram = mgr.stop_llama(kill_any_running=True)
-        return {"stopped": True, "llm_running": mgr.is_llm_running(), "vram": vram}
+        with mgr._lock:
+            if mgr.get_active_job() or mgr._sampling:
+                raise HTTPException(409, "Wait for the current job before unloading a model.")
+            had_speech = bool(mgr.speech.engine)
+            if had_speech:
+                mgr.speech.stop()
+            vram = mgr.get_vram() if had_speech and not mgr.owns_llm() else mgr.stop_llama()
+            return {"stopped": True, "llm_running": mgr.is_llm_running(), "vram": vram}
 
     @application.post("/api/pick-folder")
     async def api_pick_folder(req: PickFolderRequest) -> dict[str, Any]:
@@ -1633,10 +1633,13 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=7860, help="Web UI port (default: 7860)")
     parser.add_argument("--llm-port", type=int, default=8080, help="llama-server port (default: 8080)")
     parser.add_argument("--ngl", type=int, default=None, help="Override GPU layers (-ngl) for llama-server")
+    parser.add_argument("--tts-idle-seconds", type=int, default=300, help="Keep speech in GPU or system memory between jobs (0 disables)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the web browser")
     args = parser.parse_args()
 
-    mgr = PipelineManager(llm_port=args.llm_port, ngl=args.ngl)
+    if not 0 <= args.tts_idle_seconds <= 86400:
+        parser.error("--tts-idle-seconds must be between 0 and 86400")
+    mgr = PipelineManager(llm_port=args.llm_port, ngl=args.ngl, tts_idle_seconds=args.tts_idle_seconds)
     application = create_app(mgr)
 
     url = f"http://{args.host}:{args.port}"

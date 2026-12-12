@@ -601,7 +601,7 @@ def stream_section(
         **SAMPLING_PARAMS,
     }
     if not enable_thinking:
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        payload["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
 
     t0 = time.monotonic()
     collected: list[str] = []
@@ -651,10 +651,10 @@ def stream_section(
     elapsed = time.monotonic() - t0
     final_text = "".join(collected).strip()
 
-    # Strip any accidental Gemma thought tags if present
+    # Strip any accidental thought tags if present
     final_text = re.sub(r"<\|thought\|>.*?<\|/thought\|>", "", final_text, flags=re.DOTALL).strip()
     final_text = re.sub(r"<thought>.*?</thought>", "", final_text, flags=re.DOTALL).strip()
-
+    final_text = re.sub(r"<think>.*?</think>", "", final_text, flags=re.DOTALL).strip()
     if not final_text:
         raise ValueError("Model returned an empty response.")
 
@@ -818,7 +818,7 @@ def main() -> int:
     parser.add_argument(
         "--enable-thinking",
         action="store_true",
-        help="Allow Gemma thinking tokens (disabled by default)",
+        help="Allow thinking tokens (disabled by default)",
     )
     parser.add_argument(
         "--stream-print",

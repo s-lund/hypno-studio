@@ -125,7 +125,7 @@ class TestAppAPI(unittest.TestCase):
         r_js = self.client.get("/static/app.js")
         self.assertEqual(r_js.status_code, 200)
 
-    def test_status_only_exposes_female_voices(self) -> None:
+    def test_status_keeps_legacy_voice_subset_and_lists_models(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.object(app_mod, "SETTINGS_PATH", Path(td) / "studio_settings.json"), \
                  mock.patch.object(self.mgr, "get_vram", return_value={"used_mib": 2048, "total_mib": 24576, "free_mib": 22528}), \
@@ -137,6 +137,10 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(data["default_style"], "classic")
         style_ids = [s["id"] for s in data["session_styles"]]
         self.assertEqual(style_ids, ["classic", "mantra", "identity"])
+        self.assertEqual([m["id"] for m in data["llms"]], ["gemma4", "qwen4"])
+        voices = {m["id"]: [v["id"] for v in m["voices"]] for m in data["tts_models"]}
+        self.assertEqual(set(voices["qwen3"]), lint_mod.VALID_SPEAKERS)
+        self.assertIn("builtin", voices["chatterbox"])
         voice_ids = {v["id"] for v in data["female_voices"]}
         self.assertEqual(voice_ids, {"serena", "vivian", "sohee", "ono_anna"})
         for male in ("aiden", "dylan", "eric", "ryan", "uncle_fu"):
@@ -153,7 +157,7 @@ class TestAppAPI(unittest.TestCase):
             with mock.patch.object(app_mod, "SETTINGS_PATH", settings_path), \
                  mock.patch.object(self.mgr, "get_vram", return_value=None), \
                  mock.patch.object(self.mgr, "is_llm_running", return_value=False):
-                r_bad = self.client.put("/api/voices/default", json={"voice": "ryan"})
+                r_bad = self.client.put("/api/voices/default", json={"voice": "unknown"})
                 self.assertEqual(r_bad.status_code, 400)
 
                 r_set = self.client.put("/api/voices/default", json={"voice": "vivian"})
@@ -181,20 +185,21 @@ class TestAppAPI(unittest.TestCase):
 
             run_calls: list[list[str]] = []
 
-            def fake_run(cmd, **kw):
+            def fake_run(python, engine, cmd, job):
                 run_calls.append(list(cmd))
                 out_idx = cmd.index("-o") + 1
                 out_path = Path(cmd[out_idx])
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00GENERATED_SAMPLE")
-                return mock.Mock(returncode=0, stdout="", stderr="")
+                return iter(())
 
             with mock.patch.object(app_mod, "VOICE_SAMPLES_DIR", samples_dir), \
                  mock.patch.object(self.mgr, "is_llm_running", return_value=True), \
                  mock.patch.object(self.mgr, "stop_llama", return_value=None) as mock_stop, \
-                 mock.patch.object(app_mod.subprocess, "run", side_effect=fake_run):
+                 mock.patch("render.all_cached", return_value=False), \
+                 mock.patch.object(self.mgr.speech, "run", side_effect=fake_run):
                 # Invalid voice rejected
-                r_bad = self.client.get("/api/voices/ryan/sample")
+                r_bad = self.client.get("/api/voices/unknown/sample")
                 self.assertEqual(r_bad.status_code, 400)
 
                 # Cached voice served immediately without running render.py
@@ -552,14 +557,14 @@ class TestAppAPI(unittest.TestCase):
                 self.assertIn("Seamless chain mode", section_call["user_prompt"])
             self.assertNotIn("# closing", long_done["script"].lower())
 
-    def test_render_rejects_male_voice(self) -> None:
+    def test_render_rejects_wrong_engine_voice(self) -> None:
         resp = self.client.post(
             "/api/render",
             json={
                 "script": "[style: Speak softly.]\n[speed 0.9]\nBreathe in slowly.\n",
                 "output_dir": str(ROOT / "output"),
                 "filename": "test_out",
-                "voice": "ryan",
+                "voice": "builtin",
             },
         )
         self.assertEqual(resp.status_code, 400)
@@ -600,7 +605,8 @@ class TestAppAPI(unittest.TestCase):
                  mock.patch.object(self.mgr, "is_llm_running", return_value=True), \
                  mock.patch.object(self.mgr, "stop_llama", return_value={"used_mib": 500, "total_mib": 24576, "free_mib": 24076}) as mock_stop, \
                  mock.patch.object(self.mgr, "get_vram", return_value={"used_mib": 500, "total_mib": 24576, "free_mib": 24076}), \
-                 mock.patch.object(app_mod.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd)):
+                 mock.patch("render.all_cached", return_value=False), \
+                 mock.patch.object(self.mgr.speech, "run", side_effect=lambda py, engine, cmd, job: FakeProc(cmd).stdout):
 
                 r_start = self.client.post(
                     "/api/render",
@@ -668,7 +674,8 @@ class TestAppAPI(unittest.TestCase):
                  mock.patch.object(app_mod, "SCRIPTS_DIR", scripts_dir), \
                  mock.patch.object(self.mgr, "is_llm_running", return_value=False), \
                  mock.patch.object(self.mgr, "get_vram", return_value=None), \
-                 mock.patch.object(app_mod.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd)):
+                 mock.patch("render.all_cached", return_value=False), \
+                 mock.patch.object(self.mgr.speech, "run", side_effect=lambda py, engine, cmd, job: FakeProc(cmd).stdout):
                 r_def = self.client.put("/api/voices/default", json={"voice": "sohee"})
                 self.assertEqual(r_def.status_code, 200)
 
