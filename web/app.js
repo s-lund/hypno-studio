@@ -131,13 +131,23 @@
   }
 
   async function apiFetch(url, options = {}) {
-    const resp = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      ...options,
-    });
+    let resp;
+    try {
+      resp = await fetch(url, {
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+        ...options,
+      });
+    } catch (_) {
+      throw new Error(
+        "Cannot reach the local Hypno Studio server (app.py). Make sure start_app.ps1 is running, then try again."
+      );
+    }
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.detail || `Request failed (${resp.status})`);
+      const detail = Array.isArray(data.detail)
+        ? data.detail.map((d) => d.msg || JSON.stringify(d)).join("; ")
+        : data.detail;
+      throw new Error(detail || `Request failed (${resp.status})`);
     }
     return data;
   }
