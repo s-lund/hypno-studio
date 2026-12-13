@@ -609,6 +609,8 @@ def stream_section(
 
     with requests.post(url, json=payload, stream=True, timeout=(15, 600)) as resp:
         resp.raise_for_status()
+        # SSE is UTF-8 even when requests defaults text/event-stream to Latin-1.
+        resp.encoding = "utf-8"
         for raw_line in resp.iter_lines(decode_unicode=True):
             if not raw_line:
                 continue

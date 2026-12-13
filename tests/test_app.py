@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import requests
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,6 +37,25 @@ def parse_sse_events(raw_text: str) -> list[tuple[str, dict]]:
 
 
 class TestHelpers(unittest.TestCase):
+    def test_studio_and_cli_decode_utf8_event_stream_without_charset(self) -> None:
+        expected = "how it works — one comfortable “café”…"
+        event = json.dumps({"choices": [{"delta": {"content": expected}}]}, ensure_ascii=False)
+        body = f"data: {event}\n\ndata: [DONE]\n\n".encode("utf-8")
+        for stream in (app_mod.stream_chat_completion, gen_mod.stream_section):
+            with self.subTest(stream=stream.__name__):
+                response = requests.Response()
+                response.status_code = 200
+                response.headers["Content-Type"] = "text/event-stream"
+                response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+                response.raw = io.BytesIO(body)
+                tokens = []
+                extra = (threading.Event(), tokens.append) if stream is app_mod.stream_chat_completion else ()
+                with mock.patch.object(requests, "post", return_value=response):
+                    text, _, _ = stream("http://test", "system", "prompt", 30, *extra)
+                self.assertEqual(text, expected)
+                if stream is app_mod.stream_chat_completion:
+                    self.assertEqual(tokens, [expected])
+
     def test_sanitize_mp3_filename(self) -> None:
         self.assertEqual(app_mod.sanitize_mp3_filename("evening_calm"), "evening_calm.mp3")
         self.assertEqual(app_mod.sanitize_mp3_filename("evening_calm.mp3"), "evening_calm.mp3")
@@ -427,6 +449,17 @@ class TestAppAPI(unittest.TestCase):
                 f"Expected '{rel_path}' to be gitignored, but git check-ignore returned {proc.returncode}",
             )
 
+
+    def test_lint_repairs_corrupted_punctuation_and_preserves_unicode(self) -> None:
+        phrase = "“It’s quiet…” — ‘breathe’"
+        broken = phrase.encode("utf-8").decode("latin-1")
+        broken_dash = "–".encode("utf-8").decode("cp1252")
+        script = f"[style: Speak softly.]\n[speed 0.9]\n{broken} {broken_dash} café — 東京.\n"
+        data = self.client.post("/api/lint", json={"script": script}).json()
+        expected = f"[style: Speak softly.]\n[speed 0.9]\n{phrase} – café — 東京.\n"
+        self.assertEqual(data["fixed_script"], expected)
+        self.assertTrue(any("punctuation" in fix for fix in data["fixes"]))
+        self.assertEqual(lint_mod.lint_script(expected), (expected, [], [], []))
 
     def test_lint_endpoint_fixes_numbers_and_adds_tags(self) -> None:
         resp = self.client.post(

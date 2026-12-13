@@ -11,7 +11,7 @@ From PowerShell in this project folder, launch the configured installation with
 ```
 
 1. **Session** — Choose the text model, style (Trance, Mantra or Identity), length and prompt. You can also load a Markdown brief. **Prompt library** saves versions locally, and **Writing options** lets you edit the full or compact system prompt.
-2. **Script** — Generate and review the streamed text, load a file, or paste your own script to skip generation. **Restore** brings back the previous script after generation. **Check & fix** normalizes tags and spells out numbers.
+2. **Script** — Generate and review the streamed text, load a file, or paste your own script to skip generation. **Restore** brings back the previous script after generation. **Check & fix** repairs garbled dashes, curly quotes and ellipses, normalizes tags and spells out numbers.
 3. **Voice & export** — Select the speech model, preview voices and star a default for each model. Choose a background, optional reverb, timing and file name. Render to play or download the MP3. Enable FLAC for a second, lossless file.
 
 Studio remembers performance and model choices in this browser. It starts with Qwen4 when both shards are installed and falls back to Gemma when they are missing. Model selection takes effect when you generate or render. The header shows the loaded model and GPU memory at stage changes. The first preview for a voice and settings can take a minute or more. Cached previews play without loading a model.

@@ -22,6 +22,13 @@ MAX_CONSECUTIVE_REPEATS = 3
 
 VALID_SPEAKERS = frozenset(QWEN_VOICES)
 
+# Only replace known misdecoded punctuation, leaving other Unicode text intact.
+PUNCTUATION_REPAIRS = {
+    char.encode("utf-8").decode(encoding, errors="replace"): char
+    for char in "–—‘’“”…"
+    for encoding in ("latin-1", "cp1252")
+}
+
 # Match any bracketed token [...]
 BRACKET_RE = re.compile(r"\[[^\]]+\]")
 STYLE_RE = re.compile(r"^\[\s*style\s*:\s*(.+?)\s*\]$", re.IGNORECASE)
@@ -249,6 +256,13 @@ def lint_script(content: str) -> tuple[str, list[str], list[str], list[str]]:
     fixes: list[str] = []
     warnings: list[str] = []
     errors: list[str] = []
+
+    # A misdecoded ellipsis ends in U+0085, which splitlines treats as a newline.
+    original = content
+    for broken, correct in PUNCTUATION_REPAIRS.items():
+        content = content.replace(broken, correct)
+    if content != original:
+        fixes.append("Repaired incorrectly encoded punctuation.")
 
     raw_lines = content.splitlines()
     processed_lines: list[str] = []
