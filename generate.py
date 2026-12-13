@@ -332,6 +332,62 @@ def apply_brief_options(
     return SessionBrief(title=brief.title, overall_notes=brief.overall_notes, sections=scaled)
 
 
+def build_development_prompts(prompt: str, directions: str, style: str, length_key: str,
+                              no_intro_outro: bool, structured: bool) -> tuple[str, str]:
+    """Develop notes for the writer, keeping script generation a separate decision."""
+    system = (
+        "You are a creative editor planning a narrated session for one speaker. "
+        "Return only a standalone writing prompt for a scriptwriter, in the language of the notes. "
+        "The listener hears a spoken voice. Describe how the narrator should evoke any sounds "
+        "and imagery through words and pacing. Leave out audio production instructions. "
+        "Never write the spoken script, delivery tags, a preamble, commentary or code fences. "
+        "Keep the user's intent, boundaries and specific details. Follow their new directions "
+        "where they change the notes. Fill gaps with concrete imagery, tone, pacing and a coherent "
+        "progression that fits this session. Avoid generic filler."
+    )
+    if structured:
+        system += (
+            " Write a Markdown brief with '# Session Brief: <title>', '## Overall Tone and Notes', "
+            "'## Sections', then '### <name>' per section, each with '- Target words: <number>' "
+            "and '- Instructions: <details>'. Preserve existing section names and word targets "
+            "unless directed otherwise. New sections should total about 550 words before length scaling."
+        )
+    else:
+        system += " Write one to three concise paragraphs of plain text, without headings."
+    styles = {
+        "classic": "classic guided trance with relaxation and suggestions",
+        "mantra": "mantras and short affirmations with pauses for repetition",
+        "identity": "identity statements addressed to 'you', without asking for repetition",
+    }
+    user = f"Session style: {styles[style]}. Length: {length_key}."
+    if no_intro_outro:
+        user += " This is part of a chain. Omit the intro and outro."
+    user += f"\n\nNotes:\n{prompt.strip()}"
+    if directions.strip():
+        user += f"\n\nNew directions:\n{directions.strip()}"
+    return system, user
+
+
+def build_revision_prompt(script: str, directions: str, no_intro_outro: bool) -> str:
+    return (
+        "Revise the following existing script. Return the complete revised script, including "
+        "unchanged passages. Keep the wording, length, order, section headings and delivery tags "
+        "wherever the requested changes allow. Do not summarize or describe edits.\n\n"
+        f"Existing script:\n{script.strip()}\n\n"
+        f"Requested changes:\n{directions.strip()}\n"
+        + ("Omit the intro and outro for a seamless chain.\n" if no_intro_outro else "")
+    )
+
+
+def with_directions(prompt: str, directions: str | None) -> str:
+    if not directions:
+        return prompt
+    return (
+        f"{prompt}\n\nNew creative directions for this session (override conflicting details "
+        f"in the original prompt, keep the required output format):\n{directions.strip()}"
+    )
+
+
 def build_freeform_user_prompt(
     prompt: str,
     style: str = "classic",

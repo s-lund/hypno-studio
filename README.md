@@ -24,6 +24,22 @@ Studio remembers performance and model choices in this browser. It starts with Q
 | Speech | [Chatterbox Original](https://huggingface.co/ResembleAI/chatterbox) | English speech with a built-in voice or a local WAV reference. Expression and guidance apply throughout. |
 | Speech | [Chatterbox Turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) | English speech with a built-in voice or a local WAV longer than five seconds. |
 
+### Develop a prompt and revise a script
+
+1. Type a few notes in **Prompt** and click **Develop prompt**. Optionally add a direction like “Focus on the rhythm of rain and leave the setting vague.” The selected local text model drafts a fuller prompt. **Markdown brief** can turn notes into sections. **Auto-detect** keeps an existing brief structured.
+2. Compare the draft with your notes. Edit it, **Try again** from the same source, or choose **Use prompt**. You can develop it again, restore the previous prompt, save a version in the prompt library or **Generate script**.
+3. Click **Revise script** in the editor or **Revise script from this mix** under the audio player, including after opening a saved review. Choose a starting point and describe your changes. For example, “Keep the opening and replace the countdown with a quiet ending.”
+
+| Start from | What the local model receives |
+| --- | --- |
+| Current script / Rendered script | The editor text or the script used for that mix. Studio asks the model to preserve unaffected passages, tags and length unless directed otherwise. |
+| Original prompt | The prompt captured when the script was generated, even if the prompt editor has changed. Studio writes a fresh script using the current session length. |
+| Current prompt | The prompt in the Session panel. You can load a saved prompt here for an older file. |
+
+Both script paths use the current writing options and style. **Use script** puts the draft in the editor. **Restore** brings back the previous editor text. Cancelling or discarding a draft leaves both editors alone. No writing action starts a render or changes existing audio or reviews.
+
+Studio keeps the original prompt text and format with new generated scripts, including after script edits and revisions. **Save script** and audio exports write a matching `scripts/<name>.prompt.json` when a prompt is known. Saved reviews also keep this information. These copies stay local and independent of the prompt library. Older files and pasted scripts without a recorded prompt can still be revised directly.
+
 ### Preview a passage
 
 Highlight part of the script and click **Preview selection**. Studio plays the complete lines you touched. With no selection, it plays the line at the cursor. Include at least one spoken line. Tags above the selection still set delivery, and the preview includes pauses within the selection, timing, background and vocal effects. Studio applies **Check and fix before rendering** to the preview when enabled, leaving editor text unchanged.

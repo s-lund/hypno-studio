@@ -36,7 +36,10 @@ import run_session as session_mod
 import model_catalog as catalog
 import vocal_echo
 from speech_worker import SpeechWorker
-from studio_files import AudioReview, RenderRequest, ReviewTake, available_stem, file_hash, list_reviews, publish_files
+from studio_files import (
+    AudioReview, PromptSource, RenderRequest, ReviewTake, available_stem, file_hash,
+    list_reviews, publish_files, read_prompt_source, script_files,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 WEB_DIR = PROJECT_ROOT / "web"
@@ -702,13 +705,13 @@ class PipelineManager:
             raise HTTPException(409, f"Stop the external server at {self.llm_base_url} first. Studio can only unload its own model.")
         return self.get_vram()
 
-    def start_generate_job(self, req: GenerateRequest) -> JobState:
+    def start_generate_job(self, req: GenerateRequest | DevelopPromptRequest | ReviseScriptRequest) -> JobState:
         job = self._acquire_job("generate")
         thread = threading.Thread(target=self._run_generate, args=(job, req), daemon=True)
         thread.start()
         return job
 
-    def _run_generate(self, job: JobState, req: GenerateRequest) -> None:
+    def _run_generate(self, job: JobState, req: GenerateRequest | DevelopPromptRequest | ReviseScriptRequest) -> None:
         try:
             self.ensure_llama_running(job, req.llm, req.profile)
             job.emit("status", {"vram": self.get_vram(), "loaded_llm": req.llm, "llm_managed": self.owns_llm(),
@@ -718,33 +721,32 @@ class PipelineManager:
                 max_tokens=req.max_tokens,
             )
 
-            brief: gen_mod.SessionBrief | None = None
-            if req.mode == "brief":
-                brief = try_parse_structured_brief(req.prompt)
-                if brief is None:
-                    raise ValueError(
-                        "Brief mode requires '## Sections' with '### <section>' headings (or multiple '## ' sections). "
-                        "Switch to Auto or Freeform mode for plain prompts."
-                    )
-            elif req.mode == "auto":
-                brief = try_parse_structured_brief(req.prompt)
+            if isinstance(req, DevelopPromptRequest):
+                structured = req.mode == "brief" or (
+                    req.mode == "auto" and try_parse_structured_brief(req.prompt) is not None
+                )
+                system, user = gen_mod.build_development_prompts(
+                    req.prompt, req.directions, req.style, length_key, req.no_intro_outro, structured
+                )
+                job.stage = "Developing prompt…"
+                job.emit("status", {"stage": job.stage})
+                draft = self._stream_draft(job, system, user, 2048 if structured else 1024)
+                if structured and try_parse_structured_brief(draft) is None:
+                    raise ValueError("The model returned an invalid Markdown brief. Try again or choose Freeform.")
+                job.stage = "Prompt ready"
+                job.progress = 1.0
+                job.finish("done", result={"prompt": draft, "llm": req.llm})
+                return
 
-            if brief is not None:
-                scaled_brief = gen_mod.apply_brief_options(
-                    brief,
-                    length_key=length_key,
-                    no_intro_outro=req.no_intro_outro,
-                )
-                raw_script = self._generate_from_brief(
-                    job,
-                    req,
-                    scaled_brief,
-                    no_intro_outro=req.no_intro_outro,
-                )
-            elif length_key == "long":
-                raw_script = self._generate_long_freeform(job, req)
+            if isinstance(req, ReviseScriptRequest):
+                job.stage = "Revising script…"
+                job.emit("status", {"stage": job.stage})
+                user = gen_mod.build_revision_prompt(req.script, req.directions, req.no_intro_outro)
+                # A loaded script can be much longer than the current session preset.
+                raw_script = self._stream_draft(job, req.system_prompt, user, 8192)
+                mode_used = "revision"
             else:
-                raw_script = self._generate_freeform(job, req, length_key=length_key)
+                raw_script, mode_used = self._generate_from_prompt(job, req, length_key)
 
             final_script = raw_script.strip() + "\n"
             lint_info: dict[str, Any] = {"fixes": [], "warnings": [], "errors": [], "applied": False}
@@ -760,6 +762,8 @@ class PipelineManager:
                     "applied": True,
                 }
 
+            if job.cancel_event.is_set():
+                raise InterruptedError("Generation cancelled by user.")
             stats = compute_script_stats(final_script)
             job.stage = "Generation complete"
             job.progress = 1.0
@@ -768,7 +772,7 @@ class PipelineManager:
                 result={
                     "llm": req.llm,
                     "script": final_script,
-                    "mode_used": "brief" if brief is not None else "freeform",
+                    "mode_used": mode_used,
                     "length_used": length_key,
                     "no_intro_outro": req.no_intro_outro,
                     "lint": lint_info,
@@ -782,6 +786,20 @@ class PipelineManager:
             job.finish("error", error=str(exc))
         finally:
             self._release_job(job)
+
+    def _generate_from_prompt(self, job: JobState, req: GenerateRequest, length_key: str) -> tuple[str, str]:
+        brief = None if req.mode == "freeform" else try_parse_structured_brief(req.prompt)
+        if brief is not None:
+            scaled = gen_mod.apply_brief_options(brief, length_key=length_key, no_intro_outro=req.no_intro_outro)
+            return self._generate_from_brief(job, req, scaled, no_intro_outro=req.no_intro_outro), "brief"
+        if req.mode == "brief":
+            raise ValueError(
+                "Brief mode requires '## Sections' with '### <section>' headings (or multiple '## ' sections). "
+                "Switch to Auto or Freeform mode for plain prompts."
+            )
+        if length_key == "long":
+            return self._generate_long_freeform(job, req), "freeform"
+        return self._generate_freeform(job, req, length_key=length_key), "freeform"
 
     def _generate_freeform(
         self,
@@ -807,7 +825,10 @@ class PipelineManager:
             length_key=length_key,
             no_intro_outro=req.no_intro_outro,
         )
-        effective_max_tokens = req.max_tokens
+        return self._stream_draft(job, req.system_prompt, gen_mod.with_directions(user_prompt, req.directions),
+                                  req.max_tokens)
+
+    def _stream_draft(self, job: JobState, system: str, user: str, max_tokens: int) -> str:
         last_err: Exception | None = None
 
         for attempt in range(1, gen_mod.MAX_RETRIES + 2):
@@ -823,17 +844,19 @@ class PipelineManager:
             try:
                 text, chunks, elapsed = stream_chat_completion(
                     base_url=self.llm_base_url,
-                    system_prompt=req.system_prompt.strip(),
-                    user_prompt=user_prompt,
-                    max_tokens=effective_max_tokens,
+                    system_prompt=system.strip(),
+                    user_prompt=user,
+                    max_tokens=max_tokens,
                     cancel_event=job.cancel_event,
                     on_token=lambda tok: job.emit("token", {"text": tok}),
                 )
+                if job.cancel_event.is_set():
+                    raise InterruptedError("Generation cancelled by user.")
                 tps = chunks / elapsed if elapsed > 0 else 0.0
                 job.emit(
                     "status",
                     {
-                        "stage": "Script generated",
+                        "stage": "Draft generated",
                         "log": f"Generated {chunks} chunks in {elapsed:.1f}s ({tps:.1f} tok/s).",
                     },
                 )
@@ -870,7 +893,7 @@ class PipelineManager:
             outline_text, _, elapsed = stream_chat_completion(
                 base_url=self.llm_base_url,
                 system_prompt=planner_sys,
-                user_prompt=planner_user,
+                user_prompt=gen_mod.with_directions(planner_user, req.directions),
                 max_tokens=1024,
                 cancel_event=job.cancel_event,
                 on_token=lambda _tok: None,
@@ -976,7 +999,7 @@ class PipelineManager:
                     text, chunks, elapsed = stream_chat_completion(
                         base_url=self.llm_base_url,
                         system_prompt=req.system_prompt.strip(),
-                        user_prompt=user_prompt,
+                        user_prompt=gen_mod.with_directions(user_prompt, req.directions),
                         max_tokens=max_tokens,
                         cancel_event=job.cancel_event,
                         on_token=lambda tok: job.emit("token", {"text": tok}),
@@ -1363,7 +1386,8 @@ class PipelineManager:
             job.stage = "New takes ready"
             return {"review": review}
 
-        files = [(script_path, SCRIPTS_DIR / script_path.name), (output_mp3, out_dir / output_mp3.name)]
+        files = script_files(script_path, SCRIPTS_DIR, req.original_prompt)
+        files.append((output_mp3, out_dir / output_mp3.name))
         if req.export_flac:
             files.append((output_mp3.with_suffix(".flac"), out_dir / f"{stem}.flac"))
         with publish_files(files):
@@ -1421,17 +1445,31 @@ class SaveSystemPromptRequest(BaseModel):
     content: str
 
 
-class GenerateRequest(BaseModel):
+class WritingRequest(BaseModel):
     profile: catalog.Profile = "balanced"
     llm: catalog.LlmId = catalog.DEFAULT_LLM
-    prompt: str = Field(..., min_length=1)
-    system_prompt: str = Field(..., min_length=1)
     style: Literal["classic", "mantra", "identity"] = "classic"
-    mode: Literal["auto", "freeform", "brief"] = "auto"
     max_tokens: int = Field(default=3072, ge=256, le=8192)
     length: Literal["short", "standard", "long"] | None = None
     no_intro_outro: bool = False
+
+
+class DevelopPromptRequest(WritingRequest, PromptSource):
+    directions: str = ""
+
+
+class ScriptRequest(WritingRequest):
+    system_prompt: str = Field(min_length=1, pattern=r"\S")
     auto_lint: bool = True
+
+
+class GenerateRequest(ScriptRequest, PromptSource):
+    directions: str | None = Field(default=None, pattern=r"\S")
+
+
+class ReviseScriptRequest(ScriptRequest):
+    script: str = Field(min_length=1, pattern=r"\S")
+    directions: str = Field(pattern=r"\S")
 
 
 class LintRequest(BaseModel):
@@ -1441,6 +1479,7 @@ class LintRequest(BaseModel):
 class SaveScriptRequest(BaseModel):
     filename: str = Field(..., min_length=1)
     script: str
+    original_prompt: PromptSource | None = None
 
 
 class SavePromptRequest(BaseModel):
@@ -1716,11 +1755,14 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
     @application.get("/api/scripts/{filename}")
     def api_load_script(filename: str) -> dict[str, Any]:
         path = resolve_safe_child(SCRIPTS_DIR, filename)
+        if path.suffix.lower() != ".txt":
+            raise HTTPException(400, "Expected a text script.")
         content = path.read_text(encoding="utf-8")
         return {
             "filename": path.name,
             "stem": path.stem,
             "content": content,
+            "original_prompt": read_prompt_source(path),
             "stats": compute_script_stats(content),
         }
 
@@ -1735,8 +1777,11 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         stem = available_stem(Path(cleaned).stem, SCRIPTS_DIR)
         path = SCRIPTS_DIR / f"{stem}.txt"
         try:
-            with path.open("x", encoding="utf-8") as file:
-                file.write(req.script.rstrip() + "\n")
+            with tempfile.TemporaryDirectory(prefix=".studio-", dir=SCRIPTS_DIR) as tmp:
+                staged = Path(tmp) / path.name
+                staged.write_text(req.script.rstrip() + "\n", encoding="utf-8")
+                with publish_files(script_files(staged, SCRIPTS_DIR, req.original_prompt)):
+                    pass
         except FileExistsError as exc:
             raise HTTPException(409, "That script name was just taken. Save again.") from exc
         return {
@@ -1760,6 +1805,16 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.post("/api/generate")
     def api_generate(req: GenerateRequest) -> dict[str, Any]:
+        job = mgr.start_generate_job(req)
+        return {"job_id": job.id, "kind": job.kind}
+
+    @application.post("/api/prompts/develop")
+    def api_develop_prompt(req: DevelopPromptRequest) -> dict[str, Any]:
+        job = mgr.start_generate_job(req)
+        return {"job_id": job.id, "kind": job.kind}
+
+    @application.post("/api/scripts/revise")
+    def api_revise_script(req: ReviseScriptRequest) -> dict[str, Any]:
         job = mgr.start_generate_job(req)
         return {"job_id": job.id, "kind": job.kind}
 

@@ -258,9 +258,26 @@ class ReviewWorkflow(unittest.TestCase):
         third = self.run_job("/api/render", **{**opts, "export_flac": False})
         self.assertEqual(third["filename"], "evening-5.mp3")
 
+    def test_original_prompt_survives_saves_renders_and_review_restart(self):
+        source = {"prompt": "Café by the sea", "mode": "freeform"}
+        opts = dict(script="Clouds.", filename="clouds", original_prompt=source)
+        saved = self.client.post("/api/scripts/save", json=opts).json()
+        self.assertEqual(saved["filename"], "clouds.txt")
+        for quality in ("off", "quick"):
+            result = self.run_job("/api/render", **opts, output_dir=str(self.root), review=quality)
+        self.restart()
+        for stem in ("clouds", "clouds-2", "clouds-3"):
+            data = self.client.get(f"/api/scripts/{stem}.txt").json()
+            self.assertEqual(data["original_prompt"], source)
+            self.assertNotIn(source["prompt"], data["content"])
+        url = "/api/reviews/" + result["review"]["id"]
+        self.assertEqual(self.client.get(url).json()["review"]["settings"]["original_prompt"], source)
+        (app.SCRIPTS_DIR / "clouds.prompt.json").write_text("{")
+        self.assertIsNone(self.client.get("/api/scripts/clouds.txt").json()["original_prompt"])
+
     def test_cancel_failed_encode_and_late_conflict_leave_no_partial_set(self):
         req = app.RenderRequest(script="Line.", filename="mix", output_dir=str(self.root),
-                                export_flac=True, review="quick")
+                                export_flac=True, review="quick", original_prompt={"prompt": "Notes"})
         for scenario in ("cancel", "failed", "missing", "conflict", "review"):
             with self.subTest(scenario=scenario):
                 job = self.manager._acquire_job("render")
@@ -286,6 +303,7 @@ class ReviewWorkflow(unittest.TestCase):
                 if scenario == "review":
                     self.assertIn("disk full", job.error)
                 self.assertFalse((app.SCRIPTS_DIR / "mix.txt").exists())
+                self.assertFalse((app.SCRIPTS_DIR / "mix.prompt.json").exists())
                 self.assertFalse((self.root / "mix.mp3").exists())
                 if scenario == "conflict":
                     self.assertEqual((self.root / "mix.flac").read_bytes(), b"another writer")

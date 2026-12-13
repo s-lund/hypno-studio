@@ -430,6 +430,7 @@ class TestAppAPI(unittest.TestCase):
             "saved_reviews/private_session.json",
             "briefs/private_topic.md",
             "scripts/private_session.txt",
+            "scripts/private_session.prompt.json",
             "prompts/custom_system.txt",
             "output/private_session.mp3",
             "output/session_chunks/chunks.json",
@@ -516,6 +517,86 @@ class TestAppAPI(unittest.TestCase):
         # Auto-lint should have converted "1" -> "one"
         self.assertIn("one calm breath", result["script"].lower())
 
+    def writing_job(self, url, body, response):
+        def stream(**kwargs):
+            kwargs["on_token"](response)
+            return response, 1, 0.1
+
+        with mock.patch.object(self.mgr, "ensure_llama_running") as load, \
+             mock.patch.object(self.mgr, "get_vram", return_value=None), \
+             mock.patch.object(app_mod, "stream_chat_completion", side_effect=stream) as completion:
+            start = self.client.post(url, json=body)
+            self.assertEqual(start.status_code, 200, start.text)
+            events = parse_sse_events(self.client.get(f"/api/jobs/{start.json()['job_id']}/events").text)
+        self.assertIn(("token", {"text": response}), events)
+        self.assertEqual(events[-1][0], "done", events[-1])
+        self.assertEqual(load.call_args.args[1:], (body["llm"], body["profile"]))
+        return events[-1][1]["result"], [c.kwargs for c in completion.call_args_list]
+
+    def test_develop_notes_without_script_instructions_or_lint(self):
+        body = dict(prompt="Rain on a roof", directions="Use a gentle rhythm", style="mantra",
+                    llm="gemma4", profile="background", no_intro_outro=True)
+        draft = "Develop 3 scenes around the rhythm of the rain."
+        result, calls = self.writing_job("/api/prompts/develop", body, draft)
+        self.assertEqual(result["prompt"], draft)
+        self.assertNotIn("script", result)
+        self.assertIn("writing prompt", calls[0]["system_prompt"])
+        for item in (body["prompt"], body["directions"], "mantra", "Omit the intro"):
+            self.assertIn(item, calls[0]["user_prompt"])
+
+    def test_script_revision_keeps_source_out_of_brief_parser(self):
+        body = dict(script="## Start\nOld line.\n## End\nKeep this.", directions="Change only the start.",
+                    system_prompt="My format", llm="qwen4", profile="speed", length="long")
+        result, calls = self.writing_job("/api/scripts/revise", body, "Take 1 breath.\nKeep this.")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["system_prompt"], body["system_prompt"])
+        self.assertIn(body["script"], calls[0]["user_prompt"])
+        self.assertIn(body["directions"], calls[0]["user_prompt"])
+        self.assertIn("one breath", result["script"])
+        self.assertEqual(result["mode_used"], "revision")
+        for key in ("directions", "script"):
+            self.assertEqual(self.client.post("/api/scripts/revise", json={**body, key: "  "}).status_code, 422)
+
+    def test_development_preserves_brief_format_and_rejects_invalid_drafts(self):
+        body = dict(prompt="## Sections\n### Opening\nWind.", llm="qwen4", profile="balanced")
+        draft = "## Sections\n### Opening\nWind in the trees."
+        result, calls = self.writing_job("/api/prompts/develop", body, draft)
+        self.assertIn("Markdown brief", calls[0]["system_prompt"])
+        self.assertEqual(result["prompt"], draft)
+        with mock.patch.object(self.mgr, "ensure_llama_running"), \
+             mock.patch.object(self.mgr, "get_vram", return_value=None), \
+             mock.patch.object(app_mod, "stream_chat_completion", return_value=("No sections", 1, 0.1)):
+            job = self.mgr._acquire_job("generate")
+            self.mgr._run_generate(job, app_mod.DevelopPromptRequest(**body))
+            self.assertEqual(job.status, "error")
+            self.assertIn("invalid Markdown brief", job.error)
+            self.assertIsNone(self.mgr.get_active_job())
+
+    def test_cancel_revision_does_not_finish_with_a_partial_draft(self):
+        def cancel(**kwargs):
+            kwargs["on_token"]("Partial")
+            self.mgr.cancel_job(job.id)
+            return "Partial", 1, 0.1
+
+        with mock.patch.object(self.mgr, "ensure_llama_running"), \
+             mock.patch.object(self.mgr, "get_vram", return_value=None), \
+             mock.patch.object(app_mod, "stream_chat_completion", side_effect=cancel):
+            job = self.mgr._acquire_job("generate")
+            req = app_mod.ReviseScriptRequest(script="Old.", directions="Change.", system_prompt="Format")
+            self.mgr._run_generate(job, req)
+            self.assertEqual(job.status, "cancelled")
+            self.assertIsNone(job.result)
+            self.assertIsNone(self.mgr.get_active_job())
+
+    def test_directions_reach_all_sections_without_becoming_a_section(self):
+        body = dict(prompt="## Sections\n### First\nWaves.\n### Second\nSand.", mode="brief",
+                    directions="## New idea\nUse moonlight", system_prompt="Format", llm="qwen4", profile="speed")
+        result, calls = self.writing_job("/api/generate", body, "Look at the moon.")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["mode_used"], "brief")
+        for call in calls:
+            self.assertIn(body["directions"], call["user_prompt"])
+
     def test_generate_short_and_long_chain_mode_routing(self) -> None:
         captured_calls: list[dict] = []
 
@@ -578,6 +659,7 @@ class TestAppAPI(unittest.TestCase):
                     "style": "identity",
                     "mode": "auto",
                     "max_tokens": 5120,
+                    "directions": "Use a garden setting.",
                     "no_intro_outro": True,
                     "auto_lint": True,
                 },
@@ -589,6 +671,8 @@ class TestAppAPI(unittest.TestCase):
             self.assertEqual(long_done["length_used"], "long")
             # 1 planner call + 3 core sections (the accidental ### closing was stripped!)
             self.assertEqual(len(captured_calls), 4)
+            for call in captured_calls:
+                self.assertIn("Use a garden setting.", call["user_prompt"])
             for section_call in captured_calls[1:]:
                 self.assertEqual(section_call["system_prompt"], "IDENTITY SYSTEM PROMPT")
                 self.assertIn("Seamless chain mode", section_call["user_prompt"])

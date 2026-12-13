@@ -21,6 +21,8 @@
     savedPrompts: [],
     loadedPromptFilename: null,
     loadedPromptSnapshot: null,
+    originalPrompt: null,
+    rendered: null,
     lastAutoFilledOutputStem: null,
     deleteConfirmArmed: false,
     deleteConfirmTimer: null,
@@ -66,6 +68,10 @@
     genNoIntroOutro: document.getElementById("gen-no-intro-outro"),
     maxTokens: document.getElementById("max-tokens"),
     generateBtn: document.getElementById("generate-btn"),
+    develop: document.getElementById("develop-prompt"),
+    restorePrompt: document.getElementById("restore-prompt"),
+    revise: document.getElementById("revise-script"),
+    reviseMix: document.getElementById("revise-mix"),
 
     sysPromptStyleBadge: document.getElementById("sysprompt-style-badge"),
     sysPromptVariant: document.getElementById("sysprompt-variant"),
@@ -327,6 +333,7 @@
     speechReview.lock(waiting);
     qualityMode.disabled = waiting;
     els.generateBtn.disabled = waiting || !llm?.ready;
+    els.develop.disabled = els.revise.disabled = els.reviseMix.disabled = els.generateBtn.disabled;
     els.renderBtn.disabled = waiting || !engine?.ready || !selectedVoice();
     els.previewSelection.disabled = els.renderBtn.disabled;
     els.savedReview.disabled = waiting;
@@ -911,6 +918,7 @@
       state.activeJobId = null;
       setBusy(false);
       const payload = JSON.parse(e.data);
+      if (kind !== "done") handlers.onFailure?.(payload.error || "Generation stopped.");
       if (kind === "done") {
         if (handlers.onDone) handlers.onDone(payload.result);
       } else if (kind === "cancelled") {
@@ -936,6 +944,7 @@
         state.activeEventSource = null;
         state.activeJobId = null;
         setBusy(false);
+        handlers.onFailure?.("Connection lost to job stream.");
         showActivity("Connection lost to job stream", 0, "error");
       }
     });
@@ -1038,6 +1047,7 @@
     }
     try {
       const data = await apiFetch(`/api/prompts/${encodeURIComponent(filename)}`);
+      els.restorePrompt.classList.add("hidden");
       els.promptInput.value = data.prompt || "";
       els.promptNameInput.value = data.name || data.stem || "";
       if (data.mode && [...els.promptMode.options].some((o) => o.value === data.mode)) {
@@ -1119,6 +1129,7 @@
     if (!filename) return;
     try {
       const data = await apiFetch(`/api/briefs/${encodeURIComponent(filename)}`);
+      els.restorePrompt.classList.add("hidden");
       els.promptInput.value = data.content;
       if (!els.promptNameInput.value.trim()) {
         els.promptNameInput.value = data.stem;
@@ -1140,7 +1151,10 @@
     if (!filename) return;
     try {
       const data = await apiFetch(`/api/scripts/${encodeURIComponent(filename)}`);
+      if (state.busy || filename !== els.scriptSelect.value) return;
       els.scriptInput.value = data.content;
+      state.originalPrompt = data.original_prompt;
+      els.undo.classList.add("hidden");
       els.outputFilename.value = data.stem;
       suggestExportName();
       els.lintBanner.classList.add("hidden");
@@ -1229,7 +1243,7 @@
     try {
       const res = await apiFetch("/api/scripts/save", {
         method: "POST",
-        body: JSON.stringify({ filename: baseName, script }),
+        body: JSON.stringify({ filename: baseName, script, original_prompt: state.originalPrompt }),
       });
       populateSelect(els.scriptSelect, res.scripts || [], "Load script…");
       els.scriptSelect.value = res.filename;
@@ -1240,82 +1254,163 @@
     }
   });
 
-  els.generateBtn.addEventListener("click", async () => {
-    const prompt = els.promptInput.value.trim();
-    const systemPrompt = els.sysPromptInput.value.trim();
-    if (!prompt) {
-      showToast("Please enter a prompt first.", "error");
-      els.promptInput.focus();
-      return;
-    }
-    if (!systemPrompt) {
-      showToast("System prompt cannot be empty.", "error");
-      document.getElementById("writing-options").open = true;
-      els.sysPromptInput.focus();
-      return;
-    }
+  function currentPrompt() {
+    return {prompt: els.promptInput.value.trim(), mode: els.promptMode.value};
+  }
 
+  function scriptSnapshot() {
+    return {script: els.scriptInput.value, original: state.originalPrompt, filename: els.scriptSelect.value};
+  }
+
+  function applyScript(text, original, lint, previous = scriptSnapshot()) {
+    state.previousScript = previous;
+    els.undo.classList.toggle("hidden", !previous.script.trim());
+    els.scriptSelect.value = "";
+    els.scriptInput.value = text;
+    state.originalPrompt = original;
+    els.scriptInput.scrollTop = 0;
+    updateScriptStatsLocal();
+    showLintBanner(lint?.applied ? lint : null);
+  }
+
+  // A full paste or clearing the editor starts an unrelated script.
+  els.scriptInput.addEventListener("beforeinput", event => {
+    const editor = els.scriptInput;
+    if (event.inputType === "insertFromPaste" && !editor.selectionStart && editor.selectionEnd === editor.value.length) {
+      state.originalPrompt = null;
+    }
+  });
+  els.scriptInput.addEventListener("input", () => {
+    if (!els.scriptInput.value.trim()) state.originalPrompt = null;
+  });
+
+  async function runWriting(develop, source, directions, handlers) {
+    const {style, max_tokens, length, no_intro_outro} = getCurrentPromptState();
+    const body = {llm: els.llm.value, profile: els.profile.value, style, max_tokens, length, no_intro_outro,
+      directions, ...(source.script ? {script: source.script} : source.original)};
+    const url = develop ? "/api/prompts/develop" : source.script ? "/api/scripts/revise" : "/api/generate";
+    if (!develop) {
+      body.system_prompt = els.sysPromptInput.value.trim();
+      body.auto_lint = els.genAutoLint.checked;
+    }
     clearLog();
-    els.lintBanner.classList.add("hidden");
-    if (els.scriptInput.value.trim()) {
-      state.previousScript = els.scriptInput.value;
-      els.undo.classList.remove("hidden");
-    }
-    let started = false;
     setBusy(true);
-    showActivity("Starting script generation…", null, "running");
-
+    showActivity("Starting local writing session…");
     try {
-      const maxTokens = parseInt(els.maxTokens.value, 10) || 3072;
-      const { job_id } = await apiFetch("/api/generate", {
-        method: "POST",
-        body: JSON.stringify({
-          prompt,
-          system_prompt: systemPrompt,
-          llm: els.llm.value,
-          profile: els.profile.value,
-          style: state.selectedStyle,
-          mode: els.promptMode.value,
-          max_tokens: maxTokens,
-          length: maxTokensToLength(maxTokens),
-          no_intro_outro: Boolean(els.genNoIntroOutro && els.genNoIntroOutro.checked),
-          auto_lint: els.genAutoLint.checked,
-        }),
-      });
-
+      const {job_id} = await apiFetch(url, {method: "POST", body: JSON.stringify(body)});
       subscribeJob(job_id, {
-        onToken(piece) {
-          if (!started) els.scriptInput.value = "";
-          started = true;
-          els.scriptInput.value += piece;
-          els.scriptInput.scrollTop = els.scriptInput.scrollHeight;
-          updateScriptStatsLocal();
-        },
-        onResetStream() {
-          els.scriptInput.value = "";
-          updateScriptStatsLocal();
-        },
-        onReplaceStream(text) {
-          started = true;
-          els.scriptInput.value = text;
-          els.scriptInput.scrollTop = els.scriptInput.scrollHeight;
-          updateScriptStatsLocal();
-        },
+        ...handlers,
         onDone(result) {
-          els.scriptInput.value = result.script || "";
-          updateScriptStatsLocal();
-          if (result.lint && result.lint.applied) {
-            showLintBanner(result.lint);
-          }
-          showActivity("Script ready. Review the text and choose a voice.", 1, "done");
-          showToast(`Script generated (${result.mode_used} mode).`);
+          showActivity(directions === undefined ? "Script ready. Review the text and choose a voice." : "Draft ready.", 1, "done");
+          handlers.onDone(result);
         },
       });
     } catch (err) {
       setBusy(false);
-      showActivity(`Error: ${err.message}`, 0, "error");
-      showToast(err.message, "error");
+      handlers.onFailure(err.message);
+      showActivity(err.message, 0, "error");
     }
+  }
+
+  const openWriting = createWritingDialog({
+    run: runWriting,
+    cancel: () => els.cancelJobBtn.click(),
+    accept(develop, text, original, lint) {
+      if (develop) {
+        state.previousPrompt = els.promptInput.value;
+        els.restorePrompt.classList.remove("hidden");
+        els.promptInput.value = text;
+        updatePromptDirty();
+      } else {
+        applyScript(text, original, lint);
+      }
+      const editor = develop ? els.promptInput : els.scriptInput;
+      editor.focus();
+      editor.scrollIntoView({block: "center"});
+      showActivity(develop ? "Prompt updated. Develop it again or generate a script." : "Script updated. Review it before rendering.", 1, "done");
+    },
+  });
+
+  els.restorePrompt.addEventListener("click", () => {
+    els.promptInput.value = state.previousPrompt;
+    els.restorePrompt.classList.add("hidden");
+    updatePromptDirty();
+  });
+
+  function readyToWrite() {
+    if (els.sysPromptInput.value.trim()) return true;
+    showToast("System prompt cannot be empty.", "error");
+    document.getElementById("writing-options").open = true;
+    els.sysPromptInput.focus();
+    return false;
+  }
+
+  function writingOptions() {
+    return {
+      context: [els.llm.selectedOptions[0].textContent, getStyleMeta(state.selectedStyle).name,
+        els.genNoIntroOutro.checked && "Skip intro and outro"].filter(Boolean).join(" · "),
+      length: els.maxTokens.selectedOptions[0].textContent,
+    };
+  }
+
+  els.develop.addEventListener("click", () => {
+    const original = currentPrompt();
+    if (!original.prompt) {
+      showToast("Enter a few notes in Prompt first.", "error");
+      els.promptInput.focus();
+      return;
+    }
+    openWriting({...writingOptions(), develop: true, sources: [{label: "Current prompt", original}]});
+  });
+
+  function revise(fromMix) {
+    if (!readyToWrite()) return;
+    const {script, original_prompt: original} = fromMix ? state.rendered
+      : {script: els.scriptInput.value, original_prompt: state.originalPrompt};
+    const prompt = currentPrompt();
+    const sources = [];
+    if (script.trim()) sources.push({label: fromMix ? "Rendered script" : "Current script", script, original});
+    if (original) sources.push({label: "Original prompt", original});
+    if (prompt.prompt && (prompt.prompt !== original?.prompt || prompt.mode !== original.mode)) {
+      sources.push({label: "Current prompt", original: prompt});
+    }
+    if (!sources.length) {
+      showToast("Enter a prompt or load a script to revise.", "error");
+      els.scriptInput.focus();
+      return;
+    }
+    openWriting({...writingOptions(), sources});
+  }
+
+  els.revise.addEventListener("click", () => revise(false));
+  els.reviseMix.addEventListener("click", () => revise(true));
+
+  els.generateBtn.addEventListener("click", () => {
+    const original = currentPrompt();
+    if (!original.prompt) {
+      showToast("Please enter a prompt first.", "error");
+      els.promptInput.focus();
+      return;
+    }
+    if (!readyToWrite()) return;
+    const previous = scriptSnapshot();
+    let streamed = "";
+    function replace(text) {
+      streamed = text;
+      els.scriptInput.value = text;
+      els.scriptInput.scrollTop = els.scriptInput.scrollHeight;
+      updateScriptStatsLocal();
+    }
+    runWriting(false, {original}, undefined, {
+      onToken(piece) { replace(streamed + piece); },
+      onResetStream() { replace(""); },
+      onReplaceStream: replace,
+      onFailure() { replace(previous.script); },
+      onDone(result) {
+        applyScript(result.script, original, result.lint, previous);
+        showToast(`Script generated (${result.mode_used} mode).`);
+      },
+    });
   });
 
   els.browseFolderBtn.addEventListener("click", async () => {
@@ -1426,6 +1521,7 @@
   });
 
   function showOutput(result, reopened = false) {
+    state.rendered = result.review?.settings || {script: result.script, original_prompt: state.originalPrompt};
     speechReview.load(result);
     state.lastOutputPath = result.output_mp3;
     els.audioPath.textContent = result.output_mp3;
@@ -1535,6 +1631,7 @@
     }
     const options = preview ? selectedLines(els.scriptInput) : {
       ...outputSettings(),
+      original_prompt: state.originalPrompt,
       review: qualityMode.value,
       export_flac: els.optFlac.checked,
     };
@@ -1601,7 +1698,9 @@
     });
   }
   els.undo.addEventListener("click", () => {
-    els.scriptInput.value = state.previousScript;
+    els.scriptInput.value = state.previousScript.script;
+    state.originalPrompt = state.previousScript.original;
+    els.scriptSelect.value = state.previousScript.filename;
     els.undo.classList.add("hidden");
     els.lintBanner.classList.add("hidden");
     updateScriptStatsLocal();

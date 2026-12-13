@@ -20,7 +20,7 @@ def available_stem(stem: str, scripts: Path, output: Path | None = None) -> str:
     candidate = stem
     version = 1
     while True:
-        paths = [scripts / f"{candidate}.txt"]
+        paths = [scripts / f"{candidate}.txt", scripts / f"{candidate}.prompt.json"]
         if output is not None:
             paths.extend(output / f"{candidate}.{ext}" for ext in ("mp3", "flac"))
         if not any(os.path.lexists(p) for p in paths):
@@ -51,7 +51,33 @@ def publish_files(files: list[tuple[Path, Path]]):
         raise
 
 
+class PromptSource(BaseModel):
+    prompt: str = Field(min_length=1, pattern=r"\S")
+    mode: Literal["auto", "freeform", "brief"] = "auto"
+
+
+def script_files(staged: Path, directory: Path, source: PromptSource | None):
+    """Keep the original prompt out of the spoken text and publish the pair together."""
+    files = [(staged, directory / staged.name)]
+    if source:
+        metadata = staged.with_suffix(".prompt.json")
+        metadata.write_text(source.model_dump_json(), encoding="utf-8")
+        files.append((metadata, directory / metadata.name))
+    return files
+
+
+def read_prompt_source(script: Path) -> PromptSource | None:
+    metadata = script.with_suffix(".prompt.json")
+    try:
+        if metadata.is_symlink():
+            return None
+        return PromptSource.model_validate_json(metadata.read_bytes())
+    except (OSError, ValueError):
+        return None
+
+
 class RenderRequest(BaseModel):
+    original_prompt: PromptSource | None = None
     review: Literal["off", "quick", "full"] = "off"
     profile: catalog.Profile = "balanced"
     tts: catalog.TtsId = "qwen3"
