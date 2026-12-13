@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import model_catalog as catalog
+import vocal_echo
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 HF_CACHE_DIR = PROJECT_ROOT / "downloads" / "hf_cache"
@@ -121,12 +122,16 @@ def ffmpeg_has_rubberband(ffmpeg_bin: str) -> bool:
 
 
 def parse_script(path: Path, default_voice: str) -> list[Event]:
+    return parse_lines(path.read_text(encoding="utf-8").splitlines(), default_voice)
+
+
+def parse_lines(lines: list[str], default_voice: str) -> list[Event]:
     events: list[Event] = []
     current_style = DEFAULT_STYLE
     current_speed = DEFAULT_SPEED
     current_voice = default_voice.lower()
 
-    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, raw in enumerate(lines, start=1):
         stripped = raw.strip()
         if not stripped:
             events.append(ParagraphPauseEvent())
@@ -847,8 +852,15 @@ def render_script(
     cache_only: bool = False,
     profile: catalog.Profile = "balanced",
     review: dict | None = None,
+    echo: bool = False,
+    echo_delay_ms: int = vocal_echo.LONG.delay_ms,
+    echo_db: float = vocal_echo.LONG.db,
+    echo_repeats: int = vocal_echo.LONG.repeats,
 ) -> dict[str, Any]:
     started = time.monotonic()
+    delay = vocal_echo.Echo(echo_delay_ms, echo_db, echo_repeats) if echo else None
+    if delay:
+        delay.validate()
     default_voice = default_voice or catalog.DEFAULT_VOICES[tts]
     if tts != "qwen3":
         model_id = catalog.TURBO_REPO if tts == "turbo" else catalog.CHATTERBOX_REPO
@@ -1025,6 +1037,7 @@ def render_script(
                             prefer_cuda=bool(tts_calls) and profile != "background")
         for i, (record, (audio, sr)) in enumerate(zip(chunk_records, chunk_wavs_for_check, strict=True), 1):
             print(f"Reviewing speech {i}/{len(chunk_records)}")
+            record["raw_key"] = keys[i - 1]
             reviewer.inspect(record, audio, sr)
         if review["action"] == "export" and [row["clip"] for row in chunk_records] != review["expected"]:
             raise RuntimeError("The cached audio changed since review. Render the original script again.")
@@ -1038,6 +1051,10 @@ def render_script(
     if reverb:
         print("Applying light vocal reverb...")
         voice_track = apply_reverb_ffmpeg(voice_track, sample_rate, ffmpeg_bin)
+
+    if delay:
+        print(f"Applying vocal echo ({echo_delay_ms} ms, {echo_db:g} dB, {echo_repeats} repeats)...")
+        voice_track = delay.apply(voice_track, sample_rate)
 
     if bed != "none":
         print(f"Mixing {bed} background bed (beat={beat_hz} Hz, level={bed_db} dB)...")
@@ -1156,6 +1173,7 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
         action="store_true",
         help="Apply light vocal reverb",
     )
+    vocal_echo.add_arguments(parser)
     parser.add_argument(
         "--flac",
         action="store_true",
@@ -1226,6 +1244,10 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
             beat_hz=args.beat,
             bed_db=args.bed_db,
             reverb=args.reverb,
+            echo=args.echo,
+            echo_delay_ms=args.echo_delay_ms,
+            echo_db=args.echo_db,
+            echo_repeats=args.echo_repeats,
             export_flac=args.flac,
             keep_chunks=args.keep_chunks,
             run_check=args.check,

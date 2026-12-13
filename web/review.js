@@ -1,5 +1,5 @@
 // The review always refers to a particular render, independent of editor changes.
-function createSpeechReview({ mix, sample, submit, notify }) {
+function createSpeechReview({ mix, sample, passage, submit, saveChoice, notify }) {
   const byId = id => document.getElementById(id);
   const panel = byId("audio-review");
   const open = byId("open-review");
@@ -11,6 +11,7 @@ function createSpeechReview({ mix, sample, submit, notify }) {
   let active;
   let id;
   let lines = [];
+  let hasMix = false;
 
   function node(tag, className, text) {
     const element = document.createElement(tag);
@@ -39,6 +40,7 @@ function createSpeechReview({ mix, sample, submit, notify }) {
     if (playing) return;
     mix.pause();
     sample.pause();
+    passage.pause();
     active = control;
     control.textContent = "■ Stop";
     player.src = take.audio_url;
@@ -53,10 +55,11 @@ function createSpeechReview({ mix, sample, submit, notify }) {
   player.addEventListener("ended", stop);
   mix.addEventListener("play", stop);
   sample.addEventListener("play", stop);
+  passage.addEventListener("play", stop);
   open.addEventListener("click", () => panel.scrollIntoView({block: "start"}));
   byId("back-to-mix").addEventListener("click", () => mix.scrollIntoView({block: "center"}));
 
-  const flagged = line => line.selected.issues.length > 0;
+  const flagged = line => line.selected.problem || line.selected.issues.length > 0;
   const changed = line => line.selected.take !== line.exported;
 
   function takeRow(line, take, i) {
@@ -68,13 +71,25 @@ function createSpeechReview({ mix, sample, submit, notify }) {
     radio.type = "radio";
     radio.name = "take-" + line.index;
     radio.checked = take === line.selected;
-    radio.addEventListener("change", () => {
+    radio.disabled = play.disabled = Boolean(take.problem);
+    radio.addEventListener("change", async () => {
+      const previous = line.selected;
       line.selected = take;
+      refresh();
+      byId("review-selection").textContent = "Saving selection…";
+      try {
+        await saveChoice(id, line.index, take.take);
+      } catch (err) {
+        line.selected = previous;
+        const element = line.element;
+        element.replaceWith(renderLine(line));
+        notify("Selection was not saved. " + err.message, "error");
+      }
       refresh();
     });
     choice.append(radio, label);
     const detail = node("div", "take-detail");
-    const issues = take.issues.join(" · ");
+    const issues = take.problem || take.issues.join(" · ");
     const status = issues || (take.transcript === null ? "Audio checked" : "Words match");
     detail.append(node("span", issues ? "warn" : "passed", status));
     if (take.transcript !== null && issues) {
@@ -97,6 +112,7 @@ function createSpeechReview({ mix, sample, submit, notify }) {
       mix.play().catch(() => notify("Could not start playback.", "error"));
       mix.scrollIntoView({block: "center"});
     }, "text-btn timecode");
+    jump.disabled = !hasMix;
     const text = node("div", "grow");
     text.append(node("small", "", `Line ${first.line_no} · ${first.voice} · ${first.speed}×`),
                 node("p", "", first.text));
@@ -113,14 +129,17 @@ function createSpeechReview({ mix, sample, submit, notify }) {
     const total = lines.length;
     const count = lines.filter(flagged).length;
     const changes = lines.filter(changed).length;
+    const missing = lines.filter(line => line.selected.problem);
     const summary = `${count} of ${total} flagged`;
     byId("review-count").textContent = summary;
     open.textContent = "Review speech · " + summary;
     retry.disabled = !count;
-    save.disabled = !changes;
-    byId("review-selection").textContent = changes
-      ? `${changes} replacement${changes === 1 ? "" : "s"} selected`
-      : "Selections match the current mix";
+    save.disabled = missing.length > 0 || (!changes && hasMix);
+    byId("review-selection").textContent = missing.length
+      ? "Choose another take or regenerate line " + missing.map(line => line.selected.line_no).join(", ")
+      : changes
+        ? `${changes} replacement${changes === 1 ? "" : "s"} selected · Saved locally`
+        : hasMix ? "Selections match the current mix" : "Mix missing · Ready to export";
     if (!count) filter.checked = false;
     filter.disabled = !count;
     for (const line of lines) {
@@ -143,20 +162,36 @@ function createSpeechReview({ mix, sample, submit, notify }) {
     panel.classList.toggle("hidden", !review);
     open.classList.toggle("hidden", !review);
     if (!review) {
+      id = null;
       lines = [];
       list.replaceChildren();
       return;
     }
     byId("review-warning").textContent = review.warning || "";
     if (result.filename) {
+      hasMix = Boolean(result.audio_url);
+      byId("back-to-mix").hidden = !hasMix;
       byId("review-source").textContent = result.filename + " · Retakes use this render’s script and settings. Editor changes apply to a new render.";
+      const s = review.settings;
+      byId("review-settings").textContent = [
+        s.tts, s.voice, s.tts === "chatterbox" && `Expression ${s.exaggeration}, guidance ${s.cfg_weight}`,
+        s.bed === "none" ? "Voice only" : `${s.bed} ${s.bed_db} dB`,
+        s.bed === "binaural" && s.beat_hz + " Hz", s.reverb && "Reverb",
+        s.echo && `Echo ${s.echo_delay_ms} ms · ${s.echo_db} dB · ${s.echo_repeats} ${s.echo_repeats === 1 ? "repeat" : "repeats"}`,
+        `Line gap ${s.line_gap} s`, `Paragraph gap ${s.para_gap} s`,
+        s.export_flac && "FLAC",
+      ].filter(Boolean).join(" · ");
+      byId("review-script").textContent = s.script;
     }
-    if (review.id !== id) {
+    if (review.id !== id || review.selected) {
       id = review.id;
       filter.checked = false;
-      lines = review.lines.map(take => ({
-        index: take.chunk_index, start: take.start_s, takes: [take], selected: take, exported: take.take,
-      }));
+      lines = review.lines.map(take => {
+        const index = take.chunk_index;
+        const takes = [take, ...(take.alternatives || [])];
+        const selected = takes.find(row => row.take === review.selected?.[index]) || take;
+        return {index, start: take.start_s, takes, selected, exported: review.exported?.[index] ?? take.take};
+      });
       list.replaceChildren(...lines.map(renderLine));
     } else {
       for (const take of review.lines) {

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <header class="topbar">
@@ -34,6 +34,11 @@
       <button id="stop-llm-btn" class="btn" type="button" disabled title="Release Studio models from GPU and system memory">Unload model</button>
     </div>
   </header>
+
+  <section id="startup-error" class="activity-bar row hidden" role="alert">
+    <span id="startup-message" class="grow warn"></span>
+    <button id="retry-startup" class="btn">Retry</button>
+  </section>
 
   <section id="activity-bar" class="activity-bar hidden" aria-live="polite">
     <div class="row">
@@ -143,6 +148,19 @@
         <textarea id="script-input" aria-label="Script editor" spellcheck="true" rows="17" placeholder="Your script will appear here as it’s written.&#10;&#10;You can also paste a script or open a saved one. Use one spoken phrase per line."></textarea>
         <div id="script-stats">0 lines · 0 words</div>
       </div>
+      <div class="field passage">
+        <div class="row">
+          <button class="btn" id="preview-selection" disabled>
+            <svg viewBox="0 0 24 24"><path d="M6 4v16l13-8Z"/></svg>
+            Preview selection
+          </button>
+          <span class="hint grow">Hear the selected lines or the current line with your mix settings.</span>
+        </div>
+        <div id="passage-result" class="field hidden">
+          <span class="hint" id="passage-label"></span>
+          <audio id="passage-player" aria-labelledby="passage-label" controls preload="metadata"></audio>
+        </div>
+      </div>
       <div id="lint-banner" class="lint-banner hidden" role="status"></div>
       <details>
         <summary>Script tag guide</summary>
@@ -212,6 +230,21 @@
           <label>Volume (dB)<input id="opt-bed-db" type="number" min="-45" max="-6" value="-24" /></label>
         </div>
         <label class="check"><input id="opt-reverb" type="checkbox" />Light vocal reverb</label>
+        <label class="check"><input id="opt-echo" type="checkbox" autocomplete="off" disabled aria-controls="echo-controls" />Vocal echo</label>
+        <p id="echo-unavailable" class="hint hidden">Restart Studio and refresh this page to enable echo.</p>
+        <fieldset id="echo-controls" class="field hidden" aria-label="Vocal echo settings">
+          <div class="segmented" role="group" aria-label="Echo presets">
+            <button type="button" data-echo-preset="long">Long repeats</button>
+            <button type="button" data-echo-preset="short">Short echo</button>
+          </div>
+          <div class="row"><label for="echo-delay-ms">Delay</label><output for="echo-delay-ms"></output></div>
+          <input id="echo-delay-ms" type="range" min="40" max="2000" step="10" />
+          <div class="row"><label for="echo-db">First repeat</label><output for="echo-db"></output></div>
+          <input id="echo-db" type="range" min="-36" max="-6" step="1" />
+          <div class="row"><label for="echo-repeats">Repeats</label><output for="echo-repeats"></output></div>
+          <input id="echo-repeats" type="range" min="1" max="6" step="1" />
+          <p class="hint">Each repeat fades by 6 dB. <span id="echo-tail"></span> Use <strong>Preview selection</strong> to listen.</p>
+        </fieldset>
       </div>
 
       <details>
@@ -228,7 +261,8 @@
 
       <div class="field export">
         <label for="output-filename">File name</label>
-        <div class="suffix"><input id="output-filename" type="text" value="session" placeholder="session" /><span>.mp3</span></div>
+        <div class="suffix"><input id="output-filename" type="text" value="session" placeholder="session" aria-describedby="export-hint" /><span>.mp3</span></div>
+        <p id="export-hint" class="hint" role="status">Studio adds a number if the script, MP3 or FLAC name is taken.</p>
         <label for="output-dir">Save to</label>
         <div class="row"><input id="output-dir" type="text" placeholder="Output folder" /><button id="browse-folder-btn" class="btn">Browse</button></div>
       </div>
@@ -240,6 +274,10 @@
           <option value="off">Off</option>
         </select>
         <p class="hint" id="quality-hint">Check each line locally and compare new takes after rendering.</p>
+        <div class="row hidden" id="resume-row">
+          <select class="grow" id="saved-review" aria-label="Saved reviews"></select>
+          <button class="btn" id="resume-review" disabled>Open review</button>
+        </div>
       </div>
       <button id="render-btn" class="btn primary" disabled>
         <svg viewBox="0 0 24 24"><path d="M3 9v6m4-10v14m5-17v20m5-16v12m4-9v6"/></svg>
@@ -265,6 +303,11 @@
       <button class="text-btn" id="back-to-mix">Back to full mix ↑</button>
     </div>
     <p class="hint" id="review-source"></p>
+    <details class="review-settings">
+      <summary>Rendered script and settings</summary>
+      <p class="hint" id="review-settings"></p>
+      <pre id="review-script"></pre>
+    </details>
     <p class="warn" id="review-warning"></p>
     <fieldset id="review-actions">
       <div class="row review-tools">
@@ -279,7 +322,7 @@
   </section>
   <footer>All processing stays on this computer. Studio reuses the speech model until it’s idle or you generate new text.</footer>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/review.js?v=6"></script>
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/review.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

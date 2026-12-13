@@ -170,11 +170,13 @@ class SpeechModels(unittest.TestCase):
         opts.update(tts="chatterbox", cfg_weight=0.3, exaggeration=0.4)
         req = app.RenderRequest(**opts)
         lines = iter(["TTS model loaded in 12.0s.", "Normalizing to -16 LUFS"])
-        (self.root / "test.mp3").write_bytes(b"mp3")
+        def encode(python, engine, args, job):
+            Path(args[args.index("-o") + 1]).write_bytes(b"mp3")
+            return lines
         with patch.object(catalog, "render_python", return_value="isolated-python"), \
              patch.object(self.manager, "is_llm_running", return_value=False), \
              patch.object(self.manager, "get_vram", return_value=None), \
-             patch.object(self.manager.speech, "run", return_value=lines) as run:
+             patch.object(self.manager.speech, "run", side_effect=encode) as run:
             job = self.manager._acquire_job("render")
             self.manager._run_render(job, req)
         self.assertEqual(job.status, "done", job.error)

@@ -14,6 +14,7 @@ from pathlib import Path
 import requests
 
 import model_catalog as catalog
+import vocal_echo
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 LLAMA_SERVER_EXE = catalog.LLAMA_SERVER
@@ -290,6 +291,7 @@ def main() -> int:
     )
     parser.add_argument("--beat", type=float, default=6.0, help="Binaural beat Hz (default: 6.0)")
     parser.add_argument("--reverb", action="store_true", help="Apply light vocal reverb")
+    vocal_echo.add_arguments(parser)
     parser.add_argument("--flac", action="store_true", help="Also export FLAC")
     parser.add_argument("--keep-chunks", action="store_true", help="Save per-line WAV chunks")
     parser.add_argument("--check", action="store_true", help="Verify chunks with faster-whisper")
@@ -297,6 +299,11 @@ def main() -> int:
     parser.add_argument("--para-gap", type=float, default=1.2, help="Paragraph gap (seconds)")
 
     args = parser.parse_args()
+    if args.echo:
+        try:
+            vocal_echo.Echo(args.echo_delay_ms, args.echo_db, args.echo_repeats).validate()
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.serve:
         return subprocess.call(llama_command(args.port, args.llm, args.ngl, args.ctx, profile=args.profile))
@@ -401,6 +408,7 @@ def main() -> int:
                 render_cmd.append("--cache-only")
             if args.reverb:
                 render_cmd.append("--reverb")
+            render_cmd.extend(vocal_echo.cli_args(args))
             if args.flac:
                 render_cmd.append("--flac")
             if args.keep_chunks:

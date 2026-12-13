@@ -11,8 +11,8 @@ From PowerShell in this project folder, launch the configured installation with
 ```
 
 1. **Session** — Choose the text model, style (Trance, Mantra or Identity), length and prompt. You can also load a Markdown brief. **Prompt library** saves versions locally, and **Writing options** lets you edit the full or compact system prompt.
-2. **Script** — Generate and review the streamed text, load a file, or paste your own script to skip generation. **Restore** brings back the previous script after generation. **Check & fix** repairs garbled dashes, curly quotes and ellipses, normalizes tags and spells out numbers.
-3. **Voice & export** — Select the speech model, preview voices and star a default for each model. Choose a background, optional reverb, timing and file name. Render to play or download the MP3. Enable FLAC for a second, lossless file.
+2. **Script** — Generate and review the streamed text, load a file, or paste your own script to skip generation. **Restore** brings back the previous script after generation. **Check & fix** repairs garbled dashes, curly quotes and ellipses, normalizes tags and spells out numbers. **Preview selection** plays a passage with the current voice and mix.
+3. **Voice & export** — Select the speech model, preview voices and star a default for each model. Choose a background, optional reverb or echo, timing and file name. Render to play or download the MP3. Enable FLAC for a second, lossless file.
 
 Studio remembers performance and model choices in this browser. It starts with Qwen4 when both shards are installed and falls back to Gemma when they are missing. Model selection takes effect when you generate or render. The header shows the loaded model and GPU memory at stage changes. The first preview for a voice and settings can take a minute or more. Cached previews play without loading a model.
 
@@ -24,18 +24,36 @@ Studio remembers performance and model choices in this browser. It starts with Q
 | Speech | [Chatterbox Original](https://huggingface.co/ResembleAI/chatterbox) | English speech with a built-in voice or a local WAV reference. Expression and guidance apply throughout. |
 | Speech | [Chatterbox Turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) | English speech with a built-in voice or a local WAV longer than five seconds. |
 
+### Preview a passage
+
+Highlight part of the script and click **Preview selection**. Studio plays the complete lines you touched. With no selection, it plays the line at the cursor. Include at least one spoken line. Tags above the selection still set delivery, and the preview includes pauses within the selection, timing, background and vocal effects. Studio applies **Check and fix before rendering** to the preview when enabled, leaving editor text unchanged.
+
+The preview player sits beneath the script. Only the latest preview mix stays in server memory. Changing the mix and previewing again reuses cached speech, as does a full render with the same lines and delivery. A short passage gets its own fades and loudness normalization, so the level may differ slightly from the full mix. Previewing leaves exports and speech reviews alone.
+
+### Add vocal echo
+
+**Vocal echo** starts off each time you open Studio. In **Voice & export**, check it to reveal **Long repeats** (1 second apart) and **Short echo** (40 ms apart). Adjust the delay, first repeat level and number of repeats. Each subsequent repeat is about 6 dB quieter. The displayed extra time lets the final repeat finish.
+
+Use **Preview selection** to compare the same passage with echo on and off. Echo and **Light vocal reverb** work independently or together. Both affect only the voice in the mix. Background audio, voice samples and individual takes stay unchanged. Saved reviews retain the original mix settings for revised exports.
+
+### Save a new version
+
+Studio shows the next export name under **File name** and checks the script, MP3 and FLAC names again before rendering. If any exists, it uses the next free name for the entire set, such as `session-2.txt`, `session-2.mp3` and optional `session-2.flac`. It stages the files until encoding finishes. Cancelling during rendering or an encoding error leaves earlier versions intact. **Save script** also adds a number if a script name is taken. These naming rules apply to Studio. Choose a new output name yourself when using the CLI.
+
 ### Review speech and replace a line
 
-Studio checks the isolated spoken lines before adding background audio, reverb or mastering. For sentence-level editing put one sentence on each line. If you put two sentences together they share a take.
+Studio checks the isolated spoken lines before adding background audio, vocal effects or mastering. For sentence-level editing put one sentence on each line. If you put two sentences together they share a take.
 
 1. Choose **Audio + spoken words** for automatic checks, **Audio only** for a faster pass or **Off** to skip review. Studio remembers the choice in this browser.
 2. After rendering, open **Review speech**. Filter to flagged lines or listen to any line. Select the timestamp to hear it in the current mix. Checks flag possible word changes, long silences, unusual timing, low volume and clipping. A flag is a listening suggestion. Speech recognition can mishear a good take.
 3. Select **Regenerate** for one occurrence or **Regenerate flagged** to try all flagged selections. Retakes use the rendered script, voice, delivery and pacing, even if the editor changed afterward.
 4. Listen and select the take you want for each line. **Export revised copy** creates a separate MP3 and optional FLAC using cached speech. All takes remain available in the current review. To go back, select **Original** and export another copy.
 
-The review and selected takes last until you refresh, start a new review or restart Studio. Save a revised copy before leaving the page. A new render from a saved text script uses the default takes. Revisions check that the cached speech still matches what you reviewed.
+Studio automatically saves each review, including retakes and your selections. After a refresh or restart, choose a saved mix under **Audio review** and click **Open review**. The latest export, line timestamps, flags and selections return. **Rendered script and settings** shows the snapshot used for retakes without replacing your editor text. A new render from a text script uses the default takes.
 
-Word checks use the local Whisper `base.en` model. If it is unavailable Studio continues with audio checks and displays a warning. To download it once, run `python render.py scripts/test_10lines.txt --check` with the main environment active and the GPU available. Studio caches voice previews and transcripts under `cache/reviews/`. You can remove this folder when Studio is closed. Retake WAVs share the raw speech cache.
+Reviews live in `saved_reviews/` and reference the speech cache. Studio checks the audio when you reopen a review and before export. If a clip is missing or changed, choose another take or regenerate that line and select the new take. A missing mix can be exported again from intact clips without speech synthesis.
+
+Word checks use the local Whisper `base.en` model. If it is unavailable Studio continues with audio checks and displays a warning. To download it once, run `python render.py scripts/test_10lines.txt --check` with the main environment active and the GPU available. Keep `cache/reviews/` (line previews and transcripts) and the raw WAVs in `cache/` (originals and retakes) for reviews you want to resume.
 
 ### Add or repair models
 
@@ -104,6 +122,8 @@ python render.py scripts/evening_calm.txt --tts turbo --profile speed
 python run_session.py scripts/evening_calm.txt --only render --tts chatterbox --exaggeration 0.4 --cfg-weight 0.35
 python render.py scripts/evening_calm.txt --tts qwen3 --voice ryan --bed binaural --beat 6 --reverb
 ```
+
+Both `render.py` and `run_session.py` require `--echo` to enable the effect. Use `--echo` alone for long repeats or `--echo --echo-delay-ms 40 --echo-db -23 --echo-repeats 3` for the short preset.
 
 For manual generation, start `.\start_llm.ps1 -Model qwen4` or `.\start_llm.ps1 -Model gemma4` in a separate terminal. In the activated environment run
 

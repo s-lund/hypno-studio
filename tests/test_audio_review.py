@@ -1,4 +1,5 @@
 """Audio review and revision tests with isolated caches and synthetic speech."""
+import json
 import tempfile
 import time
 import unittest
@@ -12,9 +13,20 @@ import app
 import audio_review
 import render
 import speech_worker
+import vocal_echo
 
 
 class QualityChecks(unittest.TestCase):
+    def test_echo_preserves_source_and_fades_at_exact_intervals(self):
+        source = np.array([0.5, 0], np.float32)
+        actual = vocal_echo.Echo(40, -20, 3).apply(source, 1000)
+        expected = np.zeros(122, np.float32)
+        expected[::40] = [0.5, 0.05, 0.025, 0.0125]
+        np.testing.assert_allclose(actual, expected)
+        np.testing.assert_array_equal(source, [0.5, 0])
+        loud = vocal_echo.Echo(40, -6, 6).apply(-np.ones(300, np.float32), 1000)
+        self.assertAlmostEqual(float(np.abs(loud).max()), 0.98)
+
     def test_words(self):
         check = audio_review.word_issues
         self.assertFalse(check("It's a beautiful day.", "IT’S a beautiful day!"))
@@ -71,6 +83,7 @@ class ReviewWorkflow(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.manager = app.PipelineManager()
         self.enterContext(patch.object(app, "SCRIPTS_DIR", self.root / "scripts"))
+        self.enterContext(patch.object(app, "SAVED_REVIEWS_DIR", self.root / "reviews"))
         self.enterContext(patch.object(render, "CACHE_DIR", self.root / "cache"))
         self.enterContext(patch.object(self.manager, "is_llm_running", return_value=False))
         self.enterContext(patch.object(self.manager, "get_vram", return_value=None))
@@ -86,6 +99,8 @@ class ReviewWorkflow(unittest.TestCase):
 
     def export(self, audio, sr, mp3_path, **kwargs):
         mp3_path.write_bytes(audio.tobytes())
+        if kwargs.get("flac_path"):
+            kwargs["flac_path"].write_bytes(b"lossless")
 
     def synthesize(self, lines, keys, missing, *args, on_cached, **kwargs):
         for i in missing:
@@ -158,6 +173,53 @@ class ReviewWorkflow(unittest.TestCase):
                                      })
             export.assert_not_called()
 
+    def test_echo_is_opt_in_and_only_changes_the_mix(self):
+        opts = dict(script="Clouds.", filename="clouds", output_dir=str(self.root),
+                    review="quick", auto_lint=False)
+        settings = dict(echo_delay_ms=300, echo_db=-12, echo_repeats=2)
+        original = self.run_job("/api/render", **opts)
+        self.assertNotIn("--echo", self.commands[-1])
+        dry = Path(original["output_mp3"]).read_bytes()
+        line = original["review"]["lines"][0]
+        dry_take = self.client.get(line["audio_url"]).content
+
+        def preview(enabled):
+            result = self.run_job("/api/preview", first_line=1, last_line=1,
+                                  **opts, echo=enabled, **settings)
+            self.assertIn("--cache-only", self.commands[-1])
+            return self.client.get(result["audio_url"]).content
+
+        wet = preview(True)
+        expected = vocal_echo.Echo(300, -12, 2).apply(np.frombuffer(dry, np.float32), 24000)
+        np.testing.assert_array_equal(np.frombuffer(wet, np.float32), expected)
+        self.assertEqual(preview(False), dry)
+        self.assertNotIn("--echo", self.commands[-1])
+        result = self.run_job("/api/render", **opts, echo=True, **settings)
+        self.assertEqual(Path(result["output_mp3"]).read_bytes(), wet)
+        review = result["review"]
+        self.assertEqual(review["lines"][0]["start_s"], line["start_s"])
+        self.assertEqual(self.client.get(review["lines"][0]["audio_url"]).content, dry_take)
+
+        # A review from before echo settings existed must still export dry.
+        old_file = app.SAVED_REVIEWS_DIR / (original["review"]["id"] + ".json")
+        saved = json.loads(old_file.read_bytes())
+        for key in ["echo", *settings]:
+            saved["request"].pop(key)
+        old_file.write_text(json.dumps(saved), encoding="utf-8")
+        self.restart()
+        for source, audio in [(review, wet), (original["review"], dry)]:
+            copy = self.run_job("/api/reviews/" + source["id"], action="export")
+            self.assertEqual(Path(copy["output_mp3"]).read_bytes(), audio)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_invalid_echo_settings_are_rejected_before_render(self):
+        for field, values in (("echo_delay_ms", (39, 2001)), ("echo_db", (-37, -5)),
+                              ("echo_repeats", (0, 7))):
+            for value in values:
+                body = {"script": "Clouds.", "filename": "clouds", "echo": True, field: value}
+                self.assertEqual(self.client.post("/api/render", json=body).status_code, 422)
+        self.assertFalse(self.commands)
+
     def test_invalid_busy_cancelled_and_multi_line_requests(self):
         review = self.initial()["review"]
         url = "/api/reviews/" + review["id"]
@@ -175,3 +237,185 @@ class ReviewWorkflow(unittest.TestCase):
         revision = self.run_job(url, action="retake", lines=[3, 1, 3])
         self.assertEqual([r["chunk_index"] for r in revision["review"]["lines"]], [1, 3])
         self.assertEqual(len(self.calls), 4)
+
+    def test_repeat_render_versions_whole_set_and_protects_manual_saves(self):
+        opts = dict(script="First.", output_dir=str(self.root), filename="evening", export_flac=True)
+        first = self.run_job("/api/render", **opts)
+        original = Path(first["output_mp3"]).read_bytes()
+        suggestion = self.client.post("/api/render/name", json={"filename": "evening.mp3", "output_dir": str(self.root)})
+        self.assertEqual(suggestion.json(), {"filename": "evening-2.mp3", "renamed": True})
+        self.assertFalse((self.root / "evening-2.mp3").exists())
+        second = self.run_job("/api/render", **{**opts, "script": "Second."})
+        self.assertEqual(second["filename"], "evening-2.mp3")
+        self.assertEqual(Path(second["script_path"]).name, "evening-2.txt")
+        self.assertTrue((self.root / "evening-2.flac").is_file())
+        self.assertEqual(Path(first["output_mp3"]).read_bytes(), original)
+        self.assertNotEqual(Path(second["output_mp3"]).read_bytes(), original)
+        saved = self.client.post("/api/scripts/save", json={"script": "Draft", "filename": "evening"})
+        self.assertEqual(saved.json()["filename"], "evening-3.txt")
+        self.assertIn("First.", Path(first["script_path"]).read_text())
+        (self.root / "evening-4.flac").write_bytes(b"older")
+        third = self.run_job("/api/render", **{**opts, "export_flac": False})
+        self.assertEqual(third["filename"], "evening-5.mp3")
+
+    def test_cancel_failed_encode_and_late_conflict_leave_no_partial_set(self):
+        req = app.RenderRequest(script="Line.", filename="mix", output_dir=str(self.root),
+                                export_flac=True, review="quick")
+        for scenario in ("cancel", "failed", "missing", "conflict", "review"):
+            with self.subTest(scenario=scenario):
+                job = self.manager._acquire_job("render")
+
+                def encode(audio, sr, mp3_path, flac_path, **kwargs):
+                    mp3_path.write_bytes(b"staged")
+                    if scenario == "failed":
+                        raise RuntimeError("FLAC failed")
+                    if scenario == "missing":
+                        return
+                    flac_path.write_bytes(b"staged")
+                    if scenario == "cancel":
+                        self.manager.cancel_job(job.id)
+                    if scenario == "conflict":
+                        (self.root / "mix.flac").write_bytes(b"another writer")
+
+                with patch.object(render, "export_normalized", side_effect=encode), \
+                     patch.object(app.AudioReview, "save", side_effect=OSError("disk full")):
+                    self.manager._run_render(job, req)
+                self.assertEqual(job.status, "cancelled" if scenario == "cancel" else "error")
+                if scenario == "missing":
+                    self.assertIn("did not produce mix.flac", job.error)
+                if scenario == "review":
+                    self.assertIn("disk full", job.error)
+                self.assertFalse((app.SCRIPTS_DIR / "mix.txt").exists())
+                self.assertFalse((self.root / "mix.mp3").exists())
+                if scenario == "conflict":
+                    self.assertEqual((self.root / "mix.flac").read_bytes(), b"another writer")
+                    (self.root / "mix.flac").unlink()
+                self.assertFalse((self.root / "mix.flac").exists())
+                self.assertFalse(list(self.root.rglob(".studio-*")))
+                self.assertFalse(self.manager._reviews)
+
+    def restart(self):
+        self.manager = app.PipelineManager()
+        self.enterContext(patch.object(self.manager, "is_llm_running", return_value=False))
+        self.enterContext(patch.object(self.manager, "get_vram", return_value=None))
+        self.client = self.enterContext(TestClient(app.create_app(self.manager)))
+
+    def test_reopen_after_restart_preserves_choices_export_and_playback(self):
+        result = self.initial()
+        url = "/api/reviews/" + result["review"]["id"]
+        row = self.run_job(url, action="retake", lines=[2])["review"]["lines"][0]
+        self.assertEqual(self.client.put(url + "/selection", json={"line": 1, "take": row["take"]}).status_code, 400)
+        choice = {"line": 2, "take": row["take"]}
+        self.assertTrue(self.client.put(url + "/selection", json=choice).json()["saved"])
+        self.assertEqual(self.client.get(url).json()["review"]["selected"], {"2": row["take"]})
+        self.restart()
+        listing = self.client.get("/api/reviews").json()["reviews"]
+        self.assertEqual([x["filename"] for x in listing], ["test.mp3"])
+        opened = self.client.get(url).json()
+        restored = opened["review"]
+        self.assertEqual(restored["selected"], {"2": row["take"]})
+        self.assertEqual(restored["settings"]["script"], result["script"])
+        self.assertEqual(restored["lines"][0]["alternatives"], [])
+        alt = restored["lines"][1]["alternatives"][0]
+        self.assertNotEqual(alt["audio_url"], row["audio_url"])
+        self.assertEqual(alt["issues"], row["issues"])
+        self.assertEqual(self.client.get(alt["audio_url"]).status_code, 200)
+        self.assertEqual(self.client.get(opened["audio_url"]).content, Path(result["output_mp3"]).read_bytes())
+        revised = self.run_job(url, action="export")
+        self.assertEqual([r["take"] for r in revised["review"]["lines"]], ["", row["take"], ""])
+        self.assertIn("--cache-only", self.commands[-1])
+        self.assertEqual(len(self.calls), 3)
+        self.restart()
+        reopened = self.client.get(url).json()
+        self.assertEqual(reopened["filename"], revised["filename"])
+        self.assertEqual(reopened["review"]["exported"], restored["selected"])
+        self.assertEqual(len(reopened["review"]["lines"][1]["alternatives"]), 1)
+
+    def test_changed_or_missing_selected_audio_blocks_only_that_take(self):
+        result = self.initial()
+        rid = result["review"]["id"]
+        url = "/api/reviews/" + rid
+        row = self.run_job(url, action="retake", lines=[2])["review"]["lines"][0]
+        choice = {"line": 2, "take": row["take"]}
+        self.client.put(url + "/selection", json=choice).raise_for_status()
+        stored = self.manager._reviews[rid].takes[2][1]
+        raw = render.CACHE_DIR / (stored.raw_key + ".wav")
+        clip = render.CACHE_DIR / "reviews" / (stored.clip + ".wav")
+        self.restart()
+        for path in (raw, clip):
+            original = path.read_bytes()
+            path.write_bytes(b"replacement")
+            for expected in ("changed", "Missing"):
+                opened = self.client.get(url).json()["review"]
+                alt = opened["lines"][1]["alternatives"][0]
+                self.assertIn(expected, alt["problem"])
+                self.assertIsNone(alt["audio_url"])
+                response = self.client.post(url, json={"action": "export"})
+                self.assertEqual(response.status_code, 409)
+                self.assertIn("Line 6", response.json()["detail"])
+                path.unlink(missing_ok=True)
+            path.write_bytes(original)
+        raw.unlink()
+        self.run_job(url, action="export", takes={})
+        self.assertEqual(len(self.calls), 3)
+
+    def test_missing_mix_can_be_restored_and_failed_choice_save_keeps_previous_selection(self):
+        result = self.initial()
+        rid = result["review"]["id"]
+        url = "/api/reviews/" + rid
+        row = self.run_job(url, action="retake", lines=[1])["review"]["lines"][0]
+        with patch.object(app.AudioReview, "save", side_effect=OSError("disk full")):
+            response = self.client.put(url + "/selection", json={"line": 1, "take": row["take"]})
+            self.assertEqual(response.status_code, 500)
+        self.assertEqual(self.client.get(url).json()["review"]["selected"], {})
+        Path(result["output_mp3"]).unlink()
+        self.restart()
+        self.assertIsNone(self.client.get(url).json()["audio_url"])
+        restored = self.run_job(url, action="export")
+        self.assertEqual(restored["review"]["lines"][0]["take"], "")
+        self.assertEqual(len(self.calls), 3)
+        self.assertTrue(Path(restored["output_mp3"]).is_file())
+
+    def test_invalid_review_files_and_ids_are_ignored(self):
+        app.SAVED_REVIEWS_DIR.mkdir()
+        (app.SAVED_REVIEWS_DIR / ("f" * 32 + ".json")).write_text("{")
+        self.assertEqual(self.client.get("/api/reviews").json()["reviews"], [])
+        self.assertEqual(self.client.get("/api/reviews/" + "f" * 32).status_code, 409)
+        self.assertEqual(self.client.get("/api/reviews/not-an-id").status_code, 404)
+
+    def test_preview_inherits_tags_pauses_and_reuses_speech_without_touching_review(self):
+        result = self.initial()
+        files = [Path(result["output_mp3"]), Path(result["script_path"]), *app.SAVED_REVIEWS_DIR.glob("*.json")]
+        before = [f.read_bytes() for f in files]
+        script = ("\nEarlier. [style: Kindly.] [voice vivian] [speed 0.8]\n[pause 8]\n"
+                  "Here are 2.\n[pause 2]\nAnother.\n\nLast.\nOutside.")
+        opts = dict(script=script, first_line=4, last_line=8, filename="test", output_dir=str(self.root),
+                    review="full", export_flac=True, bed="pink", reverb=True, line_gap=0.1, para_gap=1.5)
+        with patch.object(render, "apply_reverb_ffmpeg", side_effect=lambda a, *args: a) as reverb, \
+             patch.object(render, "mix_with_bed", side_effect=lambda a, *args, **kwargs: a) as mix:
+            preview = self.run_job("/api/preview", **opts)
+            self.assertEqual([e.text for e in self.calls[2:]], ["Here are two.", "Another.", "Last."])
+            self.assertTrue(all((e.voice, e.style, e.speed) == ("vivian", "Kindly.", 0.8) for e in self.calls[2:]))
+            self.assertAlmostEqual(len(mix.call_args.args[0]) / 24000, 0.2 + 3 + 2 + 1.5 + 0.5)
+            self.assertEqual(self.client.get(preview["audio_url"]).headers["content-type"], "audio/mpeg")
+            self.assertNotIn("--flac", self.commands[-1])
+            self.assertNotIn("--review-plan", self.commands[-1])
+            self.run_job("/api/preview", **opts, bed_db=-18)
+            self.assertEqual(reverb.call_count, 2)
+            self.assertEqual(mix.call_args.kwargs["bed_db"], -18)
+            self.assertIn("--cache-only", self.commands[-1])
+            self.assertEqual(len(self.calls), 5)
+            self.assertEqual(self.client.get(preview["audio_url"]).status_code, 404)
+        self.assertEqual([f.read_bytes() for f in files], before)
+        self.assertEqual(list(app.SCRIPTS_DIR.glob("*.txt")), [files[1]])
+        self.assertEqual(list(self.root.glob("*.mp3")), [files[0]])
+        self.run_job("/api/render", script=script, output_dir=str(self.root), filename="complete")
+        self.assertEqual([e.text for e in self.calls[5:]], ["Earlier.", "Outside."])
+
+    def test_preview_rejects_bad_ranges_and_tags_without_speech(self):
+        for first, last in ((1, 1), (2, 1), (1, 3)):
+            response = self.client.post("/api/preview", json={
+                "script": "[pause 2]\nHello.", "first_line": first, "last_line": last, "auto_lint": False,
+            })
+            self.assertEqual(response.status_code, 400)
+        self.assertFalse(self.commands)

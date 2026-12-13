@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 import webbrowser
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from importlib.util import find_spec
@@ -26,7 +26,7 @@ from typing import Any, Literal
 import requests
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -34,12 +34,15 @@ import generate as gen_mod
 import lint as lint_mod
 import run_session as session_mod
 import model_catalog as catalog
+import vocal_echo
 from speech_worker import SpeechWorker
+from studio_files import AudioReview, RenderRequest, ReviewTake, available_stem, file_hash, list_reviews, publish_files
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 WEB_DIR = PROJECT_ROOT / "web"
 PROMPTS_DIR = PROJECT_ROOT / "prompts"
 SAVED_PROMPTS_DIR = PROJECT_ROOT / "saved_prompts"
+SAVED_REVIEWS_DIR = PROJECT_ROOT / "saved_reviews"
 BRIEFS_DIR = PROJECT_ROOT / "briefs"
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
@@ -233,6 +236,13 @@ def sanitize_mp3_filename(raw_name: str) -> str:
             return f"session_{stamp}.mp3"
         return f"{stem}.mp3"
     return f"{cleaned}.mp3"
+
+
+def export_name(filename: str, output_dir: str) -> tuple[Path, str, bool]:
+    directory = Path(output_dir.strip() or DEFAULT_OUTPUT_DIR).resolve()
+    requested = Path(sanitize_mp3_filename(filename)).stem
+    stem = available_stem(requested, SCRIPTS_DIR, directory)
+    return directory, stem, stem != requested
 
 
 def compute_script_stats(script_text: str) -> dict[str, Any]:
@@ -496,6 +506,7 @@ class JobState:
     subscribers: list[queue.Queue[dict[str, Any] | None]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     subprocess: subprocess.Popen[str] | None = None
+    publishing: bool = False
 
     def emit(self, event_type: str, data: dict[str, Any]) -> None:
         evt = {"type": event_type, "data": data}
@@ -538,11 +549,25 @@ class JobState:
                 self.subscribers.remove(q)
 
 
-@dataclass
-class AudioReview:
-    request: RenderRequest
-    # Occurrence -> take ID -> fingerprint of the audio the user heard.
-    allowed: dict[int, dict[str, str]]
+def preview_passage(req: PreviewRequest) -> str:
+    """Keep delivery tags from before the selection, without earlier speech or pauses."""
+    import render
+
+    lines = req.script.replace("\r\n", "\n").split("\n")
+    if not req.first_line <= req.last_line <= len(lines):
+        raise HTTPException(400, "Select a valid range of script lines.")
+    prefix = "\n".join(lines[:req.first_line - 1])
+    if req.auto_lint:
+        # Match the full render even when an earlier line contains inline tags.
+        prefix = lint_mod.lint_script(prefix)[0]
+    tags = [line for line in prefix.splitlines()
+            if any(pattern.match(line.strip()) for pattern in (render.VOICE_RE, render.STYLE_RE, render.SPEED_RE))]
+    passage = "\n".join([*tags, *lines[req.first_line - 1:req.last_line]])
+    if req.auto_lint:
+        passage = lint_mod.lint_script(passage)[0]
+    if not any(isinstance(ev, render.SayEvent) for ev in render.parse_lines(passage.splitlines(), req.voice)):
+        raise HTTPException(400, "Select at least one spoken line to preview.")
+    return passage
 
 
 class PipelineManager:
@@ -560,7 +585,9 @@ class PipelineManager:
         self._active_job_id: str | None = None
         self._jobs: dict[str, JobState] = {}
         self._audio_tokens: dict[str, Path] = {}
+        self._tokens_by_path: dict[Path, str] = {}
         self._reviews: dict[str, AudioReview] = {}
+        self._preview: tuple[str, bytes] | None = None
 
     def get_vram(self) -> dict[str, int] | None:
         vram = session_mod.query_vram_mib()
@@ -591,10 +618,13 @@ class PipelineManager:
             return self._jobs.get(job_id)
 
     def register_audio(self, mp3_path: Path) -> str:
-        token = uuid.uuid4().hex
+        path = mp3_path.resolve()
         with self._lock:
-            self._audio_tokens[token] = mp3_path.resolve()
-        return token
+            if path not in self._tokens_by_path:
+                token = uuid.uuid4().hex
+                self._audio_tokens[token] = path
+                self._tokens_by_path[path] = token
+            return self._tokens_by_path[path]
 
     def resolve_audio(self, token: str) -> Path | None:
         with self._lock:
@@ -1044,24 +1074,96 @@ class PipelineManager:
 
     def start_render_job(self, req: RenderRequest) -> JobState:
         req.voice = validate_voice(req.tts, (req.voice or "").strip() or get_default_voice(req.tts))
+        action = "render"
+        if isinstance(req, PreviewRequest):
+            action = "preview"
+            req = req.model_copy(update={"script": preview_passage(req), "auto_lint": False,
+                                         "export_flac": False, "review": "off"})
         job = self._acquire_job("render")
-        thread = threading.Thread(target=self._run_render, args=(job, req), daemon=True)
-        thread.start()
+        threading.Thread(target=self._run_render, args=(job, req, action), daemon=True).start()
         return job
 
-    def start_review_job(self, review_id: str, edit: ReviewEdit) -> JobState:
+    def _get_review(self, review_id: str) -> AudioReview:
+        if not re.fullmatch(r"[a-f0-9]{32}", review_id):
+            raise HTTPException(404, "Review not found.")
         with self._lock:
-            review = self._reviews.get(review_id)
-            if review is None:
-                raise HTTPException(404, "Review expired. Render the script again.")
+            if review_id not in self._reviews:
+                try:
+                    path = SAVED_REVIEWS_DIR / f"{review_id}.json"
+                    self._reviews[review_id] = AudioReview.model_validate_json(path.read_bytes())
+                except FileNotFoundError as exc:
+                    raise HTTPException(404, "Review not found.") from exc
+                except (ValueError, OSError) as exc:
+                    raise HTTPException(409, "Cannot read this saved review.") from exc
+            return self._reviews[review_id]
+
+    def _save_review(self, review_id, review):
+        with self._lock:
+            review.save(SAVED_REVIEWS_DIR, review_id)
+            self._reviews[review_id] = review
+
+    def select_take(self, review_id: str, choice: TakeChoice):
+        with self._lock:
+            review = self._get_review(review_id)
+            if choice.take not in review.allowed.get(choice.line, {}):
+                raise HTTPException(400, "Choose a take from the matching line in this review.")
+            if self.get_active_job():
+                raise HTTPException(409, "Wait for the current job before changing takes.")
+            selected = {**review.selected, choice.line: choice.take}
+            try:
+                self._save_review(review_id, review.model_copy(update={"selected": selected}))
+            except OSError as exc:
+                raise HTTPException(500, "Could not save your selection. Check free disk space.") from exc
+
+    def _public_take(self, row, memo):
+        import render
+
+        problem = row.problem(render.CACHE_DIR, memo)
+        path = render.CACHE_DIR / "reviews" / f"{row.clip}.wav"
+        data = row.model_dump(exclude={"clip", "raw_key", "raw_hash", "preview_hash"})
+        data.update(problem=problem, audio_url=None if problem else f"/api/audio/{self.register_audio(path)}")
+        return data
+
+    def reopen_review(self, review_id):
+        review = self._get_review(review_id)
+        req = review.request
+        memo = {}
+        lines = []
+        for takes, mixed in zip(review.takes.values(), review.selected_rows(review.exported), strict=True):
+            original = self._public_take(takes[0], memo)
+            original["start_s"] = mixed.start_s
+            original["alternatives"] = [self._public_take(row, memo) for row in takes[1:]]
+            lines.append(original)
+        path = Path(req.output_dir) / review.filename
+        available = path.is_file()
+        return {
+            "filename": path.name, "output_mp3": str(path),
+            "file_size_bytes": path.stat().st_size if available else None,
+            "audio_url": f"/api/audio/{self.register_audio(path)}" if available else None,
+            "review": {"id": review_id, "lines": lines, "selected": review.selected,
+                       "exported": review.exported, "warning": review.warning,
+                       "settings": req.model_dump()},
+        }
+
+    def start_review_job(self, review_id: str, edit: ReviewEdit) -> JobState:
+        import render
+
+        with self._lock:
+            review = self._get_review(review_id)
+            allowed = review.allowed
             if edit.action == "retake":
-                if not edit.lines or edit.takes or not set(edit.lines) <= review.allowed.keys():
+                if not edit.lines or edit.takes or not set(edit.lines) <= allowed.keys():
                     raise HTTPException(400, "Choose spoken lines from this review.")
                 variants = {index: uuid.uuid4().hex for index in set(edit.lines)}
             else:
-                if edit.lines or any(take not in review.allowed.get(i, {}) for i, take in edit.takes.items()):
+                variants = edit.takes if "takes" in edit.model_fields_set else review.selected
+                if edit.lines or any(take not in allowed.get(i, {}) for i, take in variants.items()):
                     raise HTTPException(400, "Choose a take from the matching line in this review.")
-                variants = edit.takes
+                memo = {}
+                for row in review.selected_rows(variants):
+                    problem = row.problem(render.CACHE_DIR, memo)
+                    if problem:
+                        raise HTTPException(409, f"Line {row.line_no} · {problem}. Choose another take or regenerate it.")
             job = self._acquire_job("render")
             req = review.request.model_copy()
             if edit.action == "export":
@@ -1075,30 +1177,38 @@ class PipelineManager:
         import render
 
         report = json.loads(plan_path.with_suffix(".result.json").read_text(encoding="utf-8"))
-        rows = report["chunks"]
-        signatures = {}
-        for row in rows:
-            signature = row.pop("clip")
-            signatures[row["chunk_index"]] = signature
-            if not re.fullmatch(r"[a-f0-9]{64}", signature):
-                raise ValueError("Invalid review clip ID.")
-            path = render.CACHE_DIR / "reviews" / f"{signature}.wav"
-            row["audio_url"] = f"/api/audio/{self.register_audio(path)}"
-            row["take"] = variants.get(row["chunk_index"], "")
-        with self._lock:
-            if action == "render":
-                allowed = {index: {"": signature} for index, signature in signatures.items()}
-                self._reviews[review_id] = AudioReview(req, allowed)
-            elif action == "retake":
-                for row in rows:
-                    index = row["chunk_index"]
-                    self._reviews[review_id].allowed[index][row["take"]] = signatures[index]
-        return {"id": review_id, "lines": rows, "warning": report.get("warning")}
+        if action == "render":
+            review = AudioReview(request=req, filename=req.filename)
+        else:
+            review = self._get_review(review_id).model_copy(deep=True)
+        if action == "export":
+            review.selected = review.exported = variants
+            review.filename = req.filename
+        review.warning = report.get("warning") or review.warning
+        lines = []
+        memo = {}
+        for record in report["chunks"]:
+            index = record["chunk_index"]
+            take = variants.get(index, "")
+            if action == "export":
+                row = next(r for r in review.takes[index] if r.take == take)
+                row.start_s = record["start_s"]
+            else:
+                raw = render.CACHE_DIR / (record["raw_key"] + ".wav")
+                clip = render.CACHE_DIR / "reviews" / (record["clip"] + ".wav")
+                row = ReviewTake(**record, take=take, raw_hash=file_hash(raw, memo),
+                                 preview_hash=file_hash(clip, memo))
+                review.takes.setdefault(index, []).append(row)
+            lines.append(self._public_take(row, memo))
+        return review, {"id": review_id, "lines": lines, "warning": review.warning,
+                        "settings": review.request.model_dump()}
 
     def _run_render(self, job: JobState, req: RenderRequest, action="render", review_id=None, variants=None) -> None:
         try:
-            with tempfile.TemporaryDirectory(prefix="studio_render_") as folder:
-                self._render_audio(job, req, Path(folder), action, review_id or job.id, variants or {})
+            with ExitStack() as staging:
+                result = self._render_audio(job, req, staging, action, review_id or job.id, variants or {})
+            job.progress = 1.0
+            job.finish("done", result=result)
         except InterruptedError as exc:
             job.finish("cancelled", error=str(exc))
         except Exception as exc:
@@ -1106,7 +1216,7 @@ class PipelineManager:
         finally:
             self._release_job(job)
 
-    def _render_audio(self, job, req, folder, action, review_id, variants):
+    def _render_audio(self, job, req, staging, action, review_id, variants):
         engine = catalog.TTS[req.tts]
         script_text = req.script.strip()
         if not script_text:
@@ -1129,19 +1239,22 @@ class PipelineManager:
             if fixes:
                 job.emit("status", {"stage": job.stage, "log": f"Applied {len(fixes)} auto-fix(es)."})
 
-        # Prepare output path & save working script copy
-        out_dir = Path(req.output_dir.strip()) if req.output_dir.strip() else DEFAULT_OUTPUT_DIR
-        out_dir.mkdir(parents=True, exist_ok=True)
-        safe_filename = sanitize_mp3_filename(req.filename)
-        output_mp3 = (out_dir / safe_filename).resolve()
-
-        SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-        script_path = (SCRIPTS_DIR / f"{output_mp3.stem}.txt").resolve()
-        if action == "retake":
-            script_path = folder / "retake.txt"
-            output_mp3 = folder / "retake.mp3"
-        if action == "export" and any(p.exists() for p in (script_path, output_mp3, output_mp3.with_suffix(".flac"))):
-            raise FileExistsError("That revision already exists. Retry to pick a new filename.")
+        persist = action in {"render", "export"}
+        out_dir = None
+        stem = action
+        if persist:
+            out_dir, stem, renamed = export_name(req.filename, req.output_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+            if renamed:
+                job.emit("status", {"stage": f"Keeping existing files. Saving as {stem}.mp3",
+                                    "log": f"Name in use. Saving the new set as {stem}."})
+        # Stage each file on the same volume as its destination, including custom folders.
+        folder = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix=".studio-", dir=out_dir)))
+        script_dir = (Path(staging.enter_context(tempfile.TemporaryDirectory(prefix=".studio-", dir=SCRIPTS_DIR)))
+                      if persist else folder)
+        script_path = script_dir / f"{stem}.txt"
+        output_mp3 = folder / f"{stem}.mp3"
         script_path.write_text(script_text.rstrip() + "\n", encoding="utf-8")
 
         voice = req.voice or get_default_voice(req.tts)
@@ -1159,6 +1272,7 @@ class PipelineManager:
         ]
         if req.reverb:
             cmd.append("--reverb")
+        cmd.extend(vocal_echo.cli_args(req))
         if req.export_flac:
             cmd.append("--flac")
 
@@ -1170,20 +1284,22 @@ class PipelineManager:
                 plan["expected"] = [takes[variants.get(i, "")] for i, takes in allowed.items()]
             plan_path.write_text(json.dumps(plan), encoding="utf-8")
             cmd.extend(["--review-plan", str(plan_path)])
-        job.stage = "Recording new takes…" if action == "retake" else f"Rendering MP3 with {engine}..."
+        job.stage = {"retake": "Recording new takes…", "preview": "Preparing passage preview…"}.get(
+            action, f"Rendering {output_mp3.name} with {engine}…")
         job.progress = 0.02
         job.emit(
             "status",
             {
                 "stage": job.stage,
                 "progress": job.progress,
-                "log": f"Recording with {engine}" if action == "retake" else f"Starting {engine} render -> {output_mp3}",
+                "log": f"Starting {engine} render for {output_mp3.name}",
             },
         )
 
         to_synthesize: int | None = None
         for line in self._speech_lines(req.tts, voice, req.exaggeration, req.cfg_weight,
-                                       script_path, output_mp3, cmd, job, req.profile, action):
+                                       script_path, output_mp3, cmd, job, req.profile,
+                                       "render" if action == "preview" else action):
             m_tot = RENDER_TOTAL_RE.search(line)
             if m_tot:
                 to_synthesize = int(m_tot.group(2))
@@ -1212,6 +1328,9 @@ class PipelineManager:
             elif "Applying light vocal reverb" in line:
                 job.stage = "Applying vocal reverb..."
                 job.progress = 0.94
+            elif "Applying vocal echo" in line:
+                job.stage = "Applying vocal echo..."
+                job.progress = 0.945
             elif "Mixing " in line and "background bed" in line:
                 job.stage = "Mixing background audio bed..."
                 job.progress = 0.95
@@ -1223,46 +1342,61 @@ class PipelineManager:
 
         if job.cancel_event.is_set():
             raise InterruptedError("Render cancelled by user.")
-        review = None
+        review = saved = None
         if req.review != "off":
             snapshot = req.model_copy(update={"auto_lint": False, "script": script_text, "voice": voice,
-                                              "filename": safe_filename, "output_dir": str(out_dir.resolve())})
-            review = self._review_result(review_id, snapshot, action, variants, plan_path)
-        if action == "retake":
-            job.stage, job.progress = "New takes ready", 1.0
-            job.finish("done", result={"review": review})
-            return
-        if not output_mp3.exists():
-            raise RuntimeError(f"Render finished but MP3 was not found at {output_mp3}.")
+                                              "filename": output_mp3.name, "output_dir": str(out_dir or folder)})
+            saved, review = self._review_result(review_id, snapshot, action, variants, plan_path)
 
+        # Once publishing starts a late Cancel must not report a completed set as cancelled.
+        with job.lock:
+            if job.cancel_event.is_set():
+                raise InterruptedError("Render cancelled by user.")
+            job.publishing = True
+        if action == "preview":
+            token = uuid.uuid4().hex
+            self._preview = (token, output_mp3.read_bytes())
+            job.stage = "Preview ready"
+            return {"audio_url": f"/api/preview/{token}", "first_line": req.first_line, "last_line": req.last_line}
+        if action == "retake":
+            self._save_review(review_id, saved)
+            job.stage = "New takes ready"
+            return {"review": review}
+
+        files = [(script_path, SCRIPTS_DIR / script_path.name), (output_mp3, out_dir / output_mp3.name)]
+        if req.export_flac:
+            files.append((output_mp3.with_suffix(".flac"), out_dir / f"{stem}.flac"))
+        with publish_files(files):
+            if saved is not None:
+                self._save_review(review_id, saved)
+        script_path = SCRIPTS_DIR / script_path.name
+        output_mp3 = out_dir / output_mp3.name
         audio_token = self.register_audio(output_mp3)
         file_size = output_mp3.stat().st_size
         job.stage = "MP3 ready"
-        job.progress = 1.0
-        job.finish(
-            "done",
-            result={
-                "review": review,
-                "output_mp3": str(output_mp3),
-                "filename": output_mp3.name,
-                "output_dir": str(output_mp3.parent),
-                "script_path": str(script_path),
-                "script": script_text,
-                "audio_url": f"/api/audio/{audio_token}",
-                "file_size_bytes": file_size,
-                "tts": req.tts,
-                "voice": voice,
-                "lint": lint_info,
-                "vram": self.get_vram(),
-            },
-        )
+        return {
+            "review": review,
+            "output_mp3": str(output_mp3),
+            "filename": output_mp3.name,
+            "output_dir": str(output_mp3.parent),
+            "script_path": str(script_path),
+            "script": script_text,
+            "audio_url": f"/api/audio/{audio_token}",
+            "file_size_bytes": file_size,
+            "tts": req.tts,
+            "voice": voice,
+            "lint": lint_info,
+            "vram": self.get_vram(),
+        }
 
     def cancel_job(self, job_id: str) -> bool:
         job = self.get_job(job_id)
         if job is None or job.status != "running":
             return False
-        job.cancel_event.set()
         with job.lock:
+            if job.publishing or job.status != "running":
+                return False
+            job.cancel_event.set()
             proc = job.subprocess
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -1338,24 +1472,20 @@ class ReviewEdit(BaseModel):
     takes: dict[int, str] = Field(default_factory=dict)
 
 
-class RenderRequest(BaseModel):
-    review: Literal["off", "quick", "full"] = "off"
-    profile: catalog.Profile = "balanced"
-    tts: catalog.TtsId = "qwen3"
-    exaggeration: float = Field(default=0.5, ge=0.25, le=1)
-    cfg_weight: float = Field(default=0.5, ge=0.1, le=1)
-    script: str = Field(..., min_length=1)
-    output_dir: str = str(DEFAULT_OUTPUT_DIR)
-    filename: str = Field(..., min_length=1)
-    voice: str | None = None
-    auto_lint: bool = True
-    reverb: bool = False
-    bed: Literal["none", "pink", "binaural"] = "none"
-    beat_hz: float = Field(default=6.0, ge=1.0, le=40.0)
-    bed_db: float = Field(default=-24.0, ge=-45.0, le=-6.0)
-    line_gap: float = Field(default=0.6, ge=0.0, le=5.0)
-    para_gap: float = Field(default=1.2, ge=0.0, le=10.0)
-    export_flac: bool = False
+class PreviewRequest(RenderRequest):
+    filename: str = "preview"
+    first_line: int = Field(ge=1)
+    last_line: int = Field(ge=1)
+
+
+class ExportNameRequest(BaseModel):
+    filename: str = Field(min_length=1)
+    output_dir: str = ""
+
+
+class TakeChoice(BaseModel):
+    line: int
+    take: str
 
 
 def open_native_folder_dialog(initial_dir: str | None = None) -> str | None:
@@ -1405,6 +1535,9 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         options = model_options()
         running = mgr.is_llm_running()
         return {
+            # Bump alongside the web client when startup or job responses change incompatibly.
+            "studio_api": 1,
+            "echo_presets": {"long": vocal_echo.LONG._asdict(), "short": vocal_echo.SHORT._asdict()},
             **options,
             "loaded_llm": session_mod.identify_llm(mgr.llm_base_url) if running else None,
             "llm_managed": mgr.owns_llm(),
@@ -1599,8 +1732,13 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         if not cleaned.lower().endswith(".txt"):
             cleaned = f"{cleaned}.txt"
         SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-        path = (SCRIPTS_DIR / cleaned).resolve()
-        path.write_text(req.script.rstrip() + "\n", encoding="utf-8")
+        stem = available_stem(Path(cleaned).stem, SCRIPTS_DIR)
+        path = SCRIPTS_DIR / f"{stem}.txt"
+        try:
+            with path.open("x", encoding="utf-8") as file:
+                file.write(req.script.rstrip() + "\n")
+        except FileExistsError as exc:
+            raise HTTPException(409, "That script name was just taken. Save again.") from exc
         return {
             "saved": True,
             "filename": path.name,
@@ -1629,6 +1767,39 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
     def api_render(req: RenderRequest) -> dict[str, Any]:
         job = mgr.start_render_job(req)
         return {"job_id": job.id, "kind": job.kind}
+
+    @application.post("/api/render/name")
+    def api_export_name(req: ExportNameRequest) -> dict[str, Any]:
+        try:
+            _, stem, renamed = export_name(req.filename, req.output_dir)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, "Check the output folder and filename.") from exc
+        return {"filename": f"{stem}.mp3", "renamed": renamed}
+
+    @application.post("/api/preview")
+    def api_preview(req: PreviewRequest) -> dict[str, Any]:
+        job = mgr.start_render_job(req)
+        return {"job_id": job.id, "kind": job.kind}
+
+    @application.get("/api/preview/{token}")
+    def api_play_preview(token: str) -> Response:
+        preview = mgr._preview
+        if not preview or preview[0] != token:
+            raise HTTPException(404, "Preview expired. Preview the selection again.")
+        return Response(preview[1], media_type="audio/mpeg")
+
+    @application.get("/api/reviews")
+    def api_reviews() -> dict[str, Any]:
+        return {"reviews": list_reviews(SAVED_REVIEWS_DIR)}
+
+    @application.get("/api/reviews/{review_id}")
+    def api_open_review(review_id: str) -> dict[str, Any]:
+        return mgr.reopen_review(review_id)
+
+    @application.put("/api/reviews/{review_id}/selection")
+    def api_select_take(review_id: str, choice: TakeChoice) -> dict[str, bool]:
+        mgr.select_take(review_id, choice)
+        return {"saved": True}
 
     @application.post("/api/reviews/{review_id}")
     def api_review(review_id: str, edit: ReviewEdit) -> dict[str, Any]:

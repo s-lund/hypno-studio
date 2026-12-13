@@ -6,10 +6,13 @@
     selectedStyle: "classic",
     llms: [],
     ttsModels: [],
+    echoPresets: null,
     lastVoices: {},
     loadingSample: false,
     playing: false,
     savingDefault: false,
+    savingTake: false,
+    openingReview: false,
     canUnload: false,
     systemPromptLoaded: "",
     systemPromptStyle: "classic",
@@ -88,6 +91,10 @@
     voiceDesc: document.getElementById("voice-description"),
     voiceHelp: document.getElementById("voice-help"),
     preview: document.getElementById("preview-voice"),
+    previewSelection: document.getElementById("preview-selection"),
+    passagePlayer: document.getElementById("passage-player"),
+    savedReview: document.getElementById("saved-review"),
+    resumeReview: document.getElementById("resume-review"),
     previewLabel: document.getElementById("preview-label"),
     previewIcon: document.getElementById("preview-icon"),
     defaultVoice: document.getElementById("default-voice"),
@@ -102,6 +109,8 @@
     outputFilename: document.getElementById("output-filename"),
     renderAutoLint: document.getElementById("render-auto-lint"),
     optReverb: document.getElementById("opt-reverb"),
+    optEcho: document.getElementById("opt-echo"),
+    echoControls: document.getElementById("echo-controls"),
     optFlac: document.getElementById("opt-flac"),
     optBed: document.getElementById("opt-bed"),
     bedControls: document.getElementById("bed-controls"),
@@ -123,7 +132,8 @@
   };
 
   const speechReview = createSpeechReview({
-    mix: els.audioPlayer, sample: sampleAudio, submit: submitReview, notify: showToast,
+    mix: els.audioPlayer, sample: sampleAudio, passage: els.passagePlayer,
+    submit: submitReview, saveChoice: saveTakeChoice, notify: showToast,
   });
   const qualityMode = document.getElementById("quality-mode");
   function describeReview() {
@@ -245,7 +255,10 @@
 
   function setBusy(isBusy) {
     state.busy = isBusy;
-    if (isBusy) stopSamplePlayback();
+    if (isBusy) {
+      stopSamplePlayback();
+      els.passagePlayer.pause();
+    }
     updateControls();
     els.lintBtn.disabled = isBusy;
     els.scriptSelect.disabled = isBusy;
@@ -258,6 +271,7 @@
   }
 
   function showActivity(stage, progress = null, mode = "running") {
+    els.activitySpinner.classList.toggle("hidden", mode !== "running");
     els.activityBar.classList.remove("hidden", "state-error", "state-done");
     if (mode === "error") els.activityBar.classList.add("state-error");
     if (mode === "done") els.activityBar.classList.add("state-done");
@@ -309,14 +323,19 @@
   function updateControls() {
     const llm = state.llms.find(m => m.id === els.llm.value);
     const engine = selectedEngine();
-    const waiting = state.busy || state.loadingSample || state.savingDefault;
+    const waiting = state.busy || state.loadingSample || state.savingDefault || state.savingTake || state.openingReview;
     speechReview.lock(waiting);
     qualityMode.disabled = waiting;
     els.generateBtn.disabled = waiting || !llm?.ready;
     els.renderBtn.disabled = waiting || !engine?.ready || !selectedVoice();
+    els.previewSelection.disabled = els.renderBtn.disabled;
+    els.savedReview.disabled = waiting;
+    els.resumeReview.disabled = waiting || !els.savedReview.value;
     els.stopLlmBtn.disabled = waiting || !state.canUnload;
     els.preview.disabled = waiting || !engine?.ready;
     els.defaultVoice.disabled = waiting;
+    els.optEcho.disabled = waiting || !state.echoPresets;
+    els.echoControls.disabled = waiting || !state.echoPresets;
     for (const control of [els.profile, els.llm, els.tts, els.voice, els.exaggeration, els.cfg, els.importVoice]) {
       control.disabled = waiting;
     }
@@ -410,6 +429,7 @@
 
   els.preview.addEventListener("click", async () => {
     if (state.playing) return stopSamplePlayback();
+    els.passagePlayer.pause();
     els.audioPlayer.pause();
     const voice = selectedVoice();
     const url = new URL(voice.sample_url, location.href);
@@ -606,11 +626,36 @@
     els.promptDirty.classList.toggle("hidden", !dirty);
   }
 
+  function outputSettings() {
+    return {output_dir: els.outputDir.value.trim(), filename: els.outputFilename.value.trim() || "session"};
+  }
+
+  let nameTimer;
+  function suggestExportName() {
+    clearTimeout(nameTimer);
+    nameTimer = setTimeout(async () => {
+      const body = JSON.stringify(outputSettings());
+      const hint = document.getElementById("export-hint");
+      try {
+        const next = await apiFetch("/api/render/name", {method: "POST", body});
+        if (body !== JSON.stringify(outputSettings())) return;
+        hint.textContent = (next.renamed ? "Name taken · Next export " : "Next export ") + next.filename;
+        hint.classList.toggle("warn", next.renamed);
+      } catch {
+        hint.classList.remove("warn");
+        hint.textContent = "Studio will check for existing files before rendering.";
+      }
+    }, 250);
+  }
+  els.outputFilename.addEventListener("input", suggestExportName);
+  els.outputDir.addEventListener("input", suggestExportName);
+
   function maybeAutoFillOutputFilename(stem) {
     if (!stem) return;
     const current = els.outputFilename.value.trim();
     if (!current || current === "session" || current === state.lastAutoFilledOutputStem) {
       els.outputFilename.value = stem;
+      suggestExportName();
       state.lastAutoFilledOutputStem = stem;
     }
   }
@@ -765,10 +810,18 @@
   async function refreshStatus(initDefaults = false) {
     try {
       const status = await apiFetch("/api/status");
+      if (status.studio_api !== 1 || !Array.isArray(status.llms) || !Array.isArray(status.tts_models)) {
+        throw new Error("This page and the running Studio server use different versions. Restart Studio with .\\start_app.ps1 and click Retry.");
+      }
       state.llms = status.llms;
       state.defaultLlm = status.default_llm;
       state.serverInstalled = status.server_installed;
       state.ttsModels = status.tts_models;
+      state.echoPresets = status.echo_presets;
+      document.getElementById("echo-unavailable").classList.toggle("hidden", !!state.echoPresets);
+      if (initDefaults || !state.echoPresets) els.optEcho.checked = false;
+      if (initDefaults && state.echoPresets) setEchoPreset("long");
+      else updateEchoControls();
       populateModels(els.llm, state.llms, initDefaults);
       populateModels(els.tts, state.ttsModels, initDefaults);
       updateModels();
@@ -806,9 +859,15 @@
         if (!els.outputDir.value.trim()) {
           els.outputDir.value = status.default_output_dir || "";
         }
+        suggestExportName();
       }
+      document.getElementById("startup-error").classList.add("hidden");
+      return true;
     } catch (err) {
-      showToast(`Status check failed: ${err.message}`, "error");
+      document.getElementById("startup-message").textContent = err.message;
+      document.getElementById("startup-error").classList.remove("hidden");
+      els.llmPill.textContent = "Studio unavailable";
+      return false;
     }
   }
 
@@ -893,8 +952,9 @@
   els.cancelJobBtn.addEventListener("click", async () => {
     if (!state.activeJobId) return;
     try {
-      await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" });
-      showActivity("Cancelling…", null, "running");
+      const job = state.activeJobId;
+      const response = await apiFetch(`/api/jobs/${encodeURIComponent(job)}/cancel`, { method: "POST" });
+      if (response.cancelled && job === state.activeJobId) showActivity("Cancelling…", null, "running");
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -1082,6 +1142,7 @@
       const data = await apiFetch(`/api/scripts/${encodeURIComponent(filename)}`);
       els.scriptInput.value = data.content;
       els.outputFilename.value = data.stem;
+      suggestExportName();
       els.lintBanner.classList.add("hidden");
       updateScriptStatsLocal();
       showToast(`Loaded script ${data.filename}`);
@@ -1172,6 +1233,7 @@
       });
       populateSelect(els.scriptSelect, res.scripts || [], "Load script…");
       els.scriptSelect.value = res.filename;
+      suggestExportName();
       showToast(`Saved script to scripts/${res.filename}`);
     } catch (err) {
       showToast(err.message, "error");
@@ -1265,6 +1327,7 @@
       });
       if (!res.cancelled && res.path) {
         els.outputDir.value = res.path;
+        suggestExportName();
       }
     } catch (err) {
       showToast(`Folder picker error: ${err.message}`, "error");
@@ -1273,24 +1336,123 @@
     }
   });
 
+  const echoFields = {
+    delay_ms: document.getElementById("echo-delay-ms"),
+    db: document.getElementById("echo-db"),
+    repeats: document.getElementById("echo-repeats"),
+  };
+  const echoButtons = els.echoControls.querySelectorAll("[data-echo-preset]");
+
+  function setEchoPreset(name) {
+    const preset = state.echoPresets[name];
+    for (const [key, field] of Object.entries(echoFields)) field.value = preset[key];
+    updateEchoControls();
+  }
+
+  function updateEchoControls() {
+    els.echoControls.classList.toggle("hidden", !els.optEcho.checked);
+    if (!els.optEcho.checked) return;
+    for (const button of echoButtons) {
+      const preset = state.echoPresets[button.dataset.echoPreset];
+      const matches = Object.entries(echoFields).every(([key, field]) => Number(field.value) === preset[key]);
+      button.setAttribute("aria-pressed", String(matches));
+    }
+    const units = {delay_ms: " ms", db: " dB", repeats: ""};
+    for (const [key, field] of Object.entries(echoFields)) {
+      const value = field.value + units[key];
+      field.setAttribute("aria-valuetext", value);
+      document.querySelector(`output[for="${field.id}"]`).textContent = value;
+    }
+    const tail = echoFields.delay_ms.value * echoFields.repeats.value / 1000;
+    document.getElementById("echo-tail").textContent = `Adds ${tail} s at the end.`;
+  }
+
+  els.optEcho.addEventListener("change", updateEchoControls);
+  for (const field of Object.values(echoFields)) field.addEventListener("input", updateEchoControls);
+  for (const button of echoButtons) {
+    button.addEventListener("click", () => setEchoPreset(button.dataset.echoPreset));
+  }
+
   els.optBed.addEventListener("change", () => {
     const val = els.optBed.value;
     els.bedControls.classList.toggle("hidden", val === "none");
     els.beatHzWrap.classList.toggle("hidden", val !== "binaural");
   });
 
-  function showOutput(result) {
+  async function loadReviews(preferred = els.savedReview.value) {
+    try {
+      const {reviews} = await apiFetch("/api/reviews");
+      els.savedReview.replaceChildren(...reviews.map(review => {
+        const date = new Date(review.updated * 1000).toLocaleString();
+        return new Option(`${review.filename} · ${review.lines} lines · ${date}`, review.id);
+      }));
+      if (reviews.some(review => review.id === preferred)) els.savedReview.value = preferred;
+      document.getElementById("resume-row").classList.toggle("hidden", !reviews.length);
+      updateControls();
+    } catch (err) {
+      showToast("Could not list saved reviews. " + err.message, "error");
+    }
+  }
+
+  async function saveTakeChoice(id, line, take) {
+    state.savingTake = true;
+    updateControls();
+    try {
+      await apiFetch("/api/reviews/" + encodeURIComponent(id) + "/selection", {
+        method: "PUT", keepalive: true, body: JSON.stringify({line, take}),
+      });
+    } finally {
+      state.savingTake = false;
+      updateControls();
+    }
+  }
+
+  els.resumeReview.addEventListener("click", async () => {
+    state.openingReview = true;
+    els.resumeReview.textContent = "Checking…";
+    updateControls();
+    try {
+      const result = await apiFetch("/api/reviews/" + encodeURIComponent(els.savedReview.value));
+      showOutput(result, true);
+      document.getElementById("audio-review").scrollIntoView({block: "start"});
+    } catch (err) {
+      showToast(err.message, "error");
+      loadReviews();
+    } finally {
+      state.openingReview = false;
+      els.resumeReview.textContent = "Open review";
+      updateControls();
+    }
+  });
+
+  function showOutput(result, reopened = false) {
     speechReview.load(result);
     state.lastOutputPath = result.output_mp3;
-    els.audioFilename.textContent = `${result.filename} (${formatBytes(result.file_size_bytes)})`;
     els.audioPath.textContent = result.output_mp3;
-    const cacheBusted = `${result.audio_url}?t=${Date.now()}`;
-    els.audioPlayer.src = cacheBusted;
-    els.downloadMp3Link.href = result.audio_url;
-    els.downloadMp3Link.download = result.filename;
+    const available = Boolean(result.audio_url);
+    for (const element of [els.audioPlayer, els.downloadMp3Link, els.openFolderBtn]) {
+      element.classList.toggle("hidden", !available);
+    }
+    els.audioPlayer.pause();
+    if (available) {
+      els.audioFilename.textContent = `${result.filename} (${formatBytes(result.file_size_bytes)})`;
+      els.audioPlayer.src = result.audio_url;
+      els.downloadMp3Link.href = result.audio_url;
+      els.downloadMp3Link.download = result.filename;
+    } else {
+      els.audioPlayer.removeAttribute("src");
+      els.audioPlayer.load();
+      els.audioFilename.textContent = "Mix missing · Export a revised copy to restore playback.";
+    }
     els.audioResult.classList.remove("hidden");
-    showActivity(`MP3 created: ${result.filename}`, 1, "done");
-    showToast(`MP3 saved to ${result.output_mp3}`);
+    if (reopened) {
+      showActivity("Review opened · " + result.filename, 1, "done");
+    } else {
+      if (result.review) loadReviews(result.review.id);
+      suggestExportName();
+      showActivity(`MP3 created: ${result.filename}`, 1, "done");
+      showToast(`MP3 saved to ${result.output_mp3}`);
+    }
   }
 
   async function submitReview(id, edit) {
@@ -1321,43 +1483,75 @@
     }
   }
 
-  els.renderBtn.addEventListener("click", async () => {
-    const script = els.scriptInput.value.trim();
-    if (!script) {
+  function mixSettings() {
+    return {
+      ...speechSettings(),
+      voice: els.voice.value,
+      auto_lint: els.renderAutoLint.checked,
+      reverb: els.optReverb.checked,
+      ...(els.optEcho.checked ? {
+        echo: true,
+        echo_delay_ms: Number(echoFields.delay_ms.value),
+        echo_db: Number(echoFields.db.value),
+        echo_repeats: Number(echoFields.repeats.value),
+      } : {echo: false}),
+      bed: els.optBed.value,
+      beat_hz: parseFloat(els.optBeat.value) || 6.0,
+      bed_db: parseFloat(els.optBedDb.value) || -24.0,
+      line_gap: Number(els.optLineGap.value || 0.6),
+      para_gap: Number(els.optParaGap.value || 1.2),
+    };
+  }
+
+  function selectedLines(editor) {
+    // The end offset is exclusive. A drag to column one excludes the next line.
+    const start = editor.selectionStart;
+    const last = Math.max(start, editor.selectionEnd - 1);
+    const lineAt = offset => editor.value.slice(0, offset).split("\n").length;
+    return {first_line: lineAt(start), last_line: lineAt(last)};
+  }
+
+  function playPassage(result) {
+    const range = result.first_line === result.last_line
+      ? "Line " + result.first_line : `Lines ${result.first_line}–${result.last_line}`;
+    document.getElementById("passage-label").textContent = range + " · Last preview";
+    document.getElementById("passage-result").classList.remove("hidden");
+    els.passagePlayer.src = result.audio_url;
+    showActivity("Preview ready · " + range, 1, "done");
+    els.passagePlayer.play().catch(err => {
+      if (err.name !== "AbortError") showToast("Press play to hear the preview.");
+    });
+  }
+
+  els.previewSelection.addEventListener("click", () => renderScript(true));
+  els.renderBtn.addEventListener("click", () => renderScript(false));
+
+  async function renderScript(preview) {
+    const script = els.scriptInput.value;
+    if (!script.trim()) {
       showToast("Script editor is empty. Generate or enter a script first.", "error");
       els.scriptInput.focus();
       return;
     }
-    const filename = els.outputFilename.value.trim() || "session";
-    const outputDir = els.outputDir.value.trim();
-
+    const options = preview ? selectedLines(els.scriptInput) : {
+      ...outputSettings(),
+      review: qualityMode.value,
+      export_flac: els.optFlac.checked,
+    };
     clearLog();
+    els.audioPlayer.pause();
     setBusy(true);
-    showActivity("Preparing MP3 render…", 0.02, "running");
+    showActivity(preview ? "Preparing passage preview…" : "Preparing MP3 render…", 0.02, "running");
 
     try {
-      const { job_id } = await apiFetch("/api/render", {
+      const { job_id } = await apiFetch(preview ? "/api/preview" : "/api/render", {
         method: "POST",
-        body: JSON.stringify({
-          script,
-          output_dir: outputDir,
-          filename,
-          ...speechSettings(),
-          voice: els.voice.value,
-          auto_lint: els.renderAutoLint.checked,
-          review: qualityMode.value,
-          reverb: els.optReverb.checked,
-          bed: els.optBed.value,
-          beat_hz: parseFloat(els.optBeat.value) || 6.0,
-          bed_db: parseFloat(els.optBedDb.value) || -24.0,
-          line_gap: Number(els.optLineGap.value || 0.6),
-          para_gap: Number(els.optParaGap.value || 1.2),
-          export_flac: els.optFlac.checked,
-        }),
+        body: JSON.stringify({script, ...mixSettings(), ...options}),
       });
 
       subscribeJob(job_id, {
         onDone(result) {
+          if (preview) return playPassage(result);
           if (result.script) {
             els.scriptInput.value = result.script;
             updateScriptStatsLocal();
@@ -1373,9 +1567,14 @@
       showActivity(`Error: ${err.message}`, 0, "error");
       showToast(err.message, "error");
     }
-  });
+  }
 
+  els.passagePlayer.addEventListener("play", () => {
+    els.audioPlayer.pause();
+    stopSamplePlayback();
+  });
   els.audioPlayer.addEventListener("play", () => {
+    els.passagePlayer.pause();
     stopSamplePlayback();
   });
 
@@ -1409,11 +1608,19 @@
   });
 
   // --- Initial Boot ---
+  const retryStartup = document.getElementById("retry-startup");
   async function init() {
-    await refreshStatus(true);
-    await loadSystemPrompt(state.selectedStyle, els.sysPromptVariant.value);
-    updateScriptStatsLocal();
+    retryStartup.disabled = true;
+    try {
+      if (!await refreshStatus(true)) return;
+      loadReviews();
+      await loadSystemPrompt(state.selectedStyle, els.sysPromptVariant.value);
+      updateScriptStatsLocal();
+    } finally {
+      retryStartup.disabled = false;
+    }
   }
 
+  retryStartup.addEventListener("click", init);
   init();
 })();

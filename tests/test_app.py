@@ -155,6 +155,9 @@ class TestAppAPI(unittest.TestCase):
                 resp = self.client.get("/api/status")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
+        self.assertEqual(data["studio_api"], 1)
+        self.assertEqual(data["echo_presets"]["long"], {"delay_ms": 1000, "db": -21, "repeats": 4})
+        self.assertEqual(data["echo_presets"]["short"], {"delay_ms": 40, "db": -23, "repeats": 3})
         self.assertEqual(data["default_voice"], "serena")
         self.assertEqual(data["default_style"], "classic")
         style_ids = [s["id"] for s in data["session_styles"]]
@@ -424,6 +427,7 @@ class TestAppAPI(unittest.TestCase):
     def test_gitignore_excludes_all_user_created_content(self) -> None:
         must_ignore = [
             "saved_prompts/my_private_prompt.json",
+            "saved_reviews/private_session.json",
             "briefs/private_topic.md",
             "scripts/private_session.txt",
             "prompts/custom_system.txt",

@@ -147,6 +147,9 @@ output { color: var(--accent); font-variant-numeric: tabular-nums; }
 .segmented { display: flex; padding: 4px; background: var(--field); border-radius: 9px; gap: 3px; }
 .segmented button { flex: 1; height: 32px; font-size: 13px; font-weight: 550; color: var(--muted); border-radius: 6px; }
 .segmented button[aria-pressed="true"] { color: #e3dcff; background: #3c325b; border-color: #625288; }
+#echo-controls { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
+#echo-controls .segmented button[aria-pressed="true"] { color: var(--mint); background: #1c3734; }
+#echo-controls .row { margin-top: 4px; }
 details { border-top: 1px solid var(--line); padding-top: 13px; }
 details + details { margin-top: -6px; }
 summary { display: flex; align-items: center; gap: 8px; color: #c9cbd9; font-size: 13px; font-weight: 550; list-style: none; }
@@ -276,6 +279,14 @@ audio { width: 100%; height: 40px; }
 .review-head .text-btn { margin-left: auto; }
 #review-count, #open-review { color: var(--mint); }
 #review-source, .review-line p { overflow-wrap: anywhere; }
+.review-settings { margin-top: 12px; }
+#review-settings { margin-block: 8px; }
+#review-script { max-height: 15em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#preview-selection { color: var(--violet); }
+.passage .row, #resume-row { flex-wrap: wrap; }
+.passage .hint { flex-basis: 135px; }
+#saved-review { flex-basis: 145px; text-overflow: ellipsis; }
+#passage-label { color: var(--mint); }
 #review-warning:not(:empty) { margin-top: 10px; }
 #review-actions { border: 0; padding: 0; margin: 0; }
 .review-tools { padding: 16px 0; gap: 12px; }
@@ -296,6 +307,7 @@ audio { width: 100%; height: 40px; }
   background: var(--field);
 }
 .take:has(:checked) { background: #1b2b30; }
+.take .check { white-space: nowrap; gap: 6px; }
 .take input { margin: 0; accent-color: var(--mint); }
 .take .btn { padding: 4px 8px; font-size: 13px; }
 .take-detail { font-size: 13px; overflow-wrap: anywhere; }
