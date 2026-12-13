@@ -23,7 +23,9 @@
     loadedPromptSnapshot: null,
     originalPrompt: null,
     rendered: null,
-    lastAutoFilledOutputStem: null,
+    outputBase: "session",
+    scriptStem: null,
+    lastAutoFilledOutputStem: "session",
     deleteConfirmArmed: false,
     deleteConfirmTimer: null,
     activeJobId: null,
@@ -65,7 +67,7 @@
     promptMode: document.getElementById("prompt-mode"),
     promptInput: document.getElementById("prompt-input"),
     genAutoLint: document.getElementById("gen-auto-lint"),
-    genNoIntroOutro: document.getElementById("gen-no-intro-outro"),
+    parts: [...document.querySelectorAll(".session-parts input")],
     maxTokens: document.getElementById("max-tokens"),
     generateBtn: document.getElementById("generate-btn"),
     develop: document.getElementById("develop-prompt"),
@@ -584,8 +586,8 @@
       opt.value = item.filename;
       const styleMap = { classic: "Classic", mantra: "Mantra", identity: "Identity" };
       const styleTag = styleMap[item.style] || "Classic";
-      const chainTag = item.no_intro_outro ? " · Chain" : "";
-      opt.textContent = `${item.name} · ${styleTag}${chainTag}`;
+      const partsTag = " · " + item.parts.join(" + ");
+      opt.textContent = `${item.name} · ${styleTag}${partsTag}`;
       els.savedPromptSelect.appendChild(opt);
     });
     if (targetVal && state.savedPrompts.some((i) => i.filename === targetVal)) {
@@ -605,6 +607,23 @@
     return "long";
   }
 
+  function selectedParts() {
+    return els.parts.filter(box => box.checked).map(box => box.value);
+  }
+
+  function updatePartControls() {
+    const single = selectedParts().length === 1;
+    for (const box of els.parts) box.disabled = single && box.checked;
+    updatePromptDirty();
+  }
+
+  for (const box of els.parts) {
+    box.addEventListener("change", () => {
+      updatePartControls();
+      maybeAutoFillOutputFilename();
+    });
+  }
+
   function getCurrentPromptState() {
     const maxTokens = parseInt(els.maxTokens.value, 10) || 3072;
     return {
@@ -613,7 +632,7 @@
       mode: els.promptMode.value,
       max_tokens: maxTokens,
       length: maxTokensToLength(maxTokens),
-      no_intro_outro: Boolean(els.genNoIntroOutro && els.genNoIntroOutro.checked),
+      parts: selectedParts(),
     };
   }
 
@@ -629,12 +648,12 @@
       cur.style !== snap.style ||
       cur.mode !== snap.mode ||
       cur.max_tokens !== snap.max_tokens ||
-      cur.no_intro_outro !== Boolean(snap.no_intro_outro);
+      cur.parts.join() !== snap.parts.join();
     els.promptDirty.classList.toggle("hidden", !dirty);
   }
 
   function outputSettings() {
-    return {output_dir: els.outputDir.value.trim(), filename: els.outputFilename.value.trim() || "session"};
+    return {output_dir: els.outputDir.value.trim(), filename: els.outputFilename.value.trim() || defaultOutputStem()};
   }
 
   let nameTimer;
@@ -657,10 +676,19 @@
   els.outputFilename.addEventListener("input", suggestExportName);
   els.outputDir.addEventListener("input", suggestExportName);
 
-  function maybeAutoFillOutputFilename(stem) {
-    if (!stem) return;
+  function defaultOutputStem() {
+    return state.scriptStem || sessionStem();
+  }
+
+  function sessionStem() {
+    return [state.outputBase, state.selectedStyle, selectedParts().join("-")].join("_");
+  }
+
+  function maybeAutoFillOutputFilename(base = state.outputBase) {
+    state.outputBase = base;
+    const stem = defaultOutputStem();
     const current = els.outputFilename.value.trim();
-    if (!current || current === "session" || current === state.lastAutoFilledOutputStem) {
+    if (!current || current === state.lastAutoFilledOutputStem) {
       els.outputFilename.value = stem;
       suggestExportName();
       state.lastAutoFilledOutputStem = stem;
@@ -713,6 +741,7 @@
       // Ignore storage restrictions
     }
     renderStyleCards();
+    maybeAutoFillOutputFilename();
     updateStyleBadgeAndPlaceholder();
     updatePromptDirty();
     try {
@@ -817,7 +846,8 @@
   async function refreshStatus(initDefaults = false) {
     try {
       const status = await apiFetch("/api/status");
-      if (status.studio_api !== 1 || !Array.isArray(status.llms) || !Array.isArray(status.tts_models)) {
+      if (status.studio_api !== 1 || !Array.isArray(status.session_parts) ||
+          !Array.isArray(status.llms) || !Array.isArray(status.tts_models)) {
         throw new Error("This page and the running Studio server use different versions. Restart Studio with .\\start_app.ps1 and click Retry.");
       }
       state.llms = status.llms;
@@ -866,7 +896,7 @@
         if (!els.outputDir.value.trim()) {
           els.outputDir.value = status.default_output_dir || "";
         }
-        suggestExportName();
+        maybeAutoFillOutputFilename();
       }
       document.getElementById("startup-error").classList.add("hidden");
       return true;
@@ -1002,7 +1032,6 @@
     try {
       const maxTokens = parseInt(els.maxTokens.value, 10) || 3072;
       const length = maxTokensToLength(maxTokens);
-      const noIntroOutro = Boolean(els.genNoIntroOutro && els.genNoIntroOutro.checked);
       const res = await apiFetch("/api/prompts/save", {
         method: "POST",
         body: JSON.stringify({
@@ -1012,7 +1041,7 @@
           mode: els.promptMode.value,
           max_tokens: maxTokens,
           length,
-          no_intro_outro: noIntroOutro,
+          parts: selectedParts(),
         }),
       });
       state.loadedPromptFilename = res.filename;
@@ -1021,7 +1050,7 @@
         style: res.style || state.selectedStyle,
         mode: res.mode || els.promptMode.value,
         max_tokens: res.max_tokens || maxTokens,
-        no_intro_outro: Boolean(res.no_intro_outro),
+        parts: res.parts,
       };
       els.promptNameInput.value = res.name || name;
       populateSavedPrompts(res.prompts || []);
@@ -1059,9 +1088,8 @@
         const lengthMap = { short: "1536", standard: "3072", long: "5120" };
         if (lengthMap[data.length]) els.maxTokens.value = lengthMap[data.length];
       }
-      if (els.genNoIntroOutro) {
-        els.genNoIntroOutro.checked = Boolean(data.no_intro_outro);
-      }
+      for (const box of els.parts) box.checked = data.parts.includes(box.value);
+      updatePartControls();
       if (data.style && state.styles.some((s) => s.id === data.style)) {
         await selectSessionStyle(data.style);
       }
@@ -1071,7 +1099,7 @@
         style: data.style || state.selectedStyle,
         mode: els.promptMode.value,
         max_tokens: parseInt(els.maxTokens.value, 10) || 3072,
-        no_intro_outro: Boolean(data.no_intro_outro),
+        parts: data.parts,
       };
       maybeAutoFillOutputFilename(data.stem);
       updatePromptDirty();
@@ -1120,9 +1148,6 @@
   els.promptInput.addEventListener("input", updatePromptDirty);
   els.promptMode.addEventListener("change", updatePromptDirty);
   els.maxTokens.addEventListener("change", updatePromptDirty);
-  if (els.genNoIntroOutro) {
-    els.genNoIntroOutro.addEventListener("change", updatePromptDirty);
-  }
 
   els.briefSelect.addEventListener("change", async () => {
     const filename = els.briefSelect.value;
@@ -1155,6 +1180,7 @@
       els.scriptInput.value = data.content;
       state.originalPrompt = data.original_prompt;
       els.undo.classList.add("hidden");
+      state.scriptStem = state.lastAutoFilledOutputStem = data.stem;
       els.outputFilename.value = data.stem;
       suggestExportName();
       els.lintBanner.classList.add("hidden");
@@ -1239,7 +1265,7 @@
       showToast("Nothing to save.", "error");
       return;
     }
-    const baseName = els.outputFilename.value.trim().replace(/\.mp3$/i, "") || "session";
+    const baseName = outputSettings().filename.replace(/\.mp3$/i, "");
     try {
       const res = await apiFetch("/api/scripts/save", {
         method: "POST",
@@ -1259,15 +1285,18 @@
   }
 
   function scriptSnapshot() {
-    return {script: els.scriptInput.value, original: state.originalPrompt, filename: els.scriptSelect.value};
+    return {script: els.scriptInput.value, original: state.originalPrompt,
+      filename: els.scriptSelect.value, stem: state.scriptStem};
   }
 
-  function applyScript(text, original, lint, previous = scriptSnapshot()) {
+  function applyScript(text, original, lint, previous = scriptSnapshot(), stem = sessionStem()) {
     state.previousScript = previous;
     els.undo.classList.toggle("hidden", !previous.script.trim());
     els.scriptSelect.value = "";
     els.scriptInput.value = text;
     state.originalPrompt = original;
+    state.scriptStem = stem;
+    maybeAutoFillOutputFilename();
     els.scriptInput.scrollTop = 0;
     updateScriptStatsLocal();
     showLintBanner(lint?.applied ? lint : null);
@@ -1278,15 +1307,21 @@
     const editor = els.scriptInput;
     if (event.inputType === "insertFromPaste" && !editor.selectionStart && editor.selectionEnd === editor.value.length) {
       state.originalPrompt = null;
+      state.scriptStem = null;
+      maybeAutoFillOutputFilename();
     }
   });
   els.scriptInput.addEventListener("input", () => {
-    if (!els.scriptInput.value.trim()) state.originalPrompt = null;
+    if (!els.scriptInput.value.trim()) {
+      state.originalPrompt = null;
+      state.scriptStem = null;
+      maybeAutoFillOutputFilename();
+    }
   });
 
   async function runWriting(develop, source, directions, handlers) {
-    const {style, max_tokens, length, no_intro_outro} = getCurrentPromptState();
-    const body = {llm: els.llm.value, profile: els.profile.value, style, max_tokens, length, no_intro_outro,
+    const {style, max_tokens, length, parts} = getCurrentPromptState();
+    const body = {llm: els.llm.value, profile: els.profile.value, style, max_tokens, length, parts,
       directions, ...(source.script ? {script: source.script} : source.original)};
     const url = develop ? "/api/prompts/develop" : source.script ? "/api/scripts/revise" : "/api/generate";
     if (!develop) {
@@ -1348,7 +1383,7 @@
   function writingOptions() {
     return {
       context: [els.llm.selectedOptions[0].textContent, getStyleMeta(state.selectedStyle).name,
-        els.genNoIntroOutro.checked && "Skip intro and outro"].filter(Boolean).join(" · "),
+        selectedParts().join(" + ")].filter(Boolean).join(" · "),
       length: els.maxTokens.selectedOptions[0].textContent,
     };
   }
@@ -1394,6 +1429,8 @@
     }
     if (!readyToWrite()) return;
     const previous = scriptSnapshot();
+    // Keep this file's name if the next piece is configured while writing.
+    const stem = sessionStem();
     let streamed = "";
     function replace(text) {
       streamed = text;
@@ -1407,7 +1444,7 @@
       onReplaceStream: replace,
       onFailure() { replace(previous.script); },
       onDone(result) {
-        applyScript(result.script, original, result.lint, previous);
+        applyScript(result.script, original, result.lint, previous, stem);
         showToast(`Script generated (${result.mode_used} mode).`);
       },
     });
@@ -1700,6 +1737,8 @@
   els.undo.addEventListener("click", () => {
     els.scriptInput.value = state.previousScript.script;
     state.originalPrompt = state.previousScript.original;
+    state.scriptStem = state.previousScript.stem;
+    maybeAutoFillOutputFilename();
     els.scriptSelect.value = state.previousScript.filename;
     els.undo.classList.add("hidden");
     els.lintBanner.classList.add("hidden");

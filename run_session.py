@@ -13,6 +13,7 @@ from pathlib import Path
 
 import requests
 
+import generate
 import model_catalog as catalog
 import vocal_echo
 
@@ -264,6 +265,8 @@ def main() -> int:
         default="classic",
         help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements)",
     )
+    parser.add_argument("--parts", nargs="+", choices=generate.SESSION_PARTS,
+                        help="Select one or more session parts in playback order")
     parser.add_argument("--compact", action="store_true", help="Use compact system prompt")
     parser.add_argument(
         "--section",
@@ -328,7 +331,10 @@ def main() -> int:
     if args.input_path.suffix.lower() == ".txt" and not do_gen:
         script_path = args.script or args.input_path
     else:
-        script_path = args.script or (SCRIPTS_DIR / f"{args.input_path.stem}.txt")
+        try:
+            script_path = args.script or SCRIPTS_DIR / generate.default_script_name(args.input_path, args.style, args.parts)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     output_mp3 = args.output or (OUTPUT_DIR / f"{script_path.stem}.mp3")
     base_url = f"http://127.0.0.1:{args.port}"
@@ -361,6 +367,8 @@ def main() -> int:
                 "--style",
                 args.style,
             ]
+            if args.parts:
+                gen_cmd.extend(["--parts", *args.parts])
             if args.compact:
                 gen_cmd.append("--compact")
             if args.stream_print:

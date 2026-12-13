@@ -24,6 +24,22 @@ Studio remembers performance and model choices in this browser. It starts with Q
 | Speech | [Chatterbox Original](https://huggingface.co/ResembleAI/chatterbox) | English speech with a built-in voice or a local WAV reference. Expression and guidance apply throughout. |
 | Speech | [Chatterbox Turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) | English speech with a built-in voice or a local WAV longer than five seconds. |
 
+### Create a session in parts
+
+Under **Session parts**, choose any one, two or all three parts for Trance, Mantra or Identity. All three are selected by default. Studio writes one script per generation, always in the order **Induction → Main → Awakener**. Induction settles attention. Main contains the suggestions, mantra cycles or Identity “you are” statements. Awakener brings the listener back to full alertness.
+
+For example, you can generate three pieces separately for editing later.
+
+| Style | Selected parts | Suggested MP3 name |
+| --- | --- | --- |
+| Trance | Induction + Main | `session_classic_induction-main.mp3` |
+| Mantra | Main | `session_mantra_main.mp3` |
+| Identity | Main + Awakener | `session_identity_main-awakener.mp3` |
+
+A loaded brief or saved prompt supplies the name in place of `session`. The script and audio share the suggested name. Changing the settings for the next piece leaves the current script's name in place until you generate again. You can type a custom name at any time. The prompt library remembers the selection. Older prompts saved with “Skip intro and outro” open with only Main selected.
+
+Freeform length applies to the selected piece. Markdown briefs keep the word targets of the included sections, scaled by the length preset. Start each `###` heading with `induction`, `main` or `awakener` to identify its part. Opening, framing and priming count as Induction. Closing, emergence and wake-up count as Awakener. Other headings, including deepener and reinforcement, count as Main. Each selected part needs a matching section in the brief.
+
 ### Develop a prompt and revise a script
 
 1. Type a few notes in **Prompt** and click **Develop prompt**. Optionally add a direction like “Focus on the rhythm of rain and leave the setting vague.” The selected local text model drafts a fuller prompt. **Markdown brief** can turn notes into sections. **Auto-detect** keeps an existing brief structured.
@@ -141,11 +157,13 @@ python render.py scripts/evening_calm.txt --tts qwen3 --voice ryan --bed binaura
 
 Both `render.py` and `run_session.py` require `--echo` to enable the effect. Use `--echo` alone for long repeats or `--echo --echo-delay-ms 40 --echo-db -23 --echo-repeats 3` for the short preset.
 
+Both `generate.py` and `run_session.py` accept `--parts` followed by one or more part names. With this option the default filename includes the style and selected parts. Without it, the CLI keeps the original brief filename stem. The older `generate.py --no-intro-outro` option selects Main only.
+
 For manual generation, start `.\start_llm.ps1 -Model qwen4` or `.\start_llm.ps1 -Model gemma4` in a separate terminal. In the activated environment run
 
 ```powershell
-python generate.py briefs/evening_calm.md --section induction --compact
-python lint.py scripts/evening_calm.txt
+python generate.py briefs/evening_calm.md --parts induction main --compact
+python lint.py scripts/evening_calm_classic_induction-main.txt
 ```
 
 Stop the manual server with Ctrl+C before using speech. Studio can reuse a matching external server for generation and only stops servers it started. Direct `render.py` calls leave GPU management to you.

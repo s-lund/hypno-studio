@@ -10,7 +10,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import requests
 
@@ -65,10 +65,68 @@ LENGTH_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-_INTRO_OUTRO_SECTION_RE = re.compile(
-    r"^(?:intro(?:duction)?|opening|framing|priming|induction|outro|closing|emergence|wake(?:\s*up)?|wrap(?:\s*up)?)$",
-    re.IGNORECASE,
-)
+SessionPart = Literal["induction", "main", "awakener"]
+SESSION_PARTS: tuple[SessionPart, ...] = ("induction", "main", "awakener")
+MAIN_CONTENT = {
+    "classic": "deepening, core suggestions and reinforcement",
+    "mantra": "first-person mantras with repetition cues and pauses for the listener",
+    "identity": "rhythmic second-person 'you are' declarations without repetition cues",
+}
+
+
+def resolve_parts(parts: list[SessionPart] | None = None, no_intro_outro: bool = False) -> list[SessionPart]:
+    """Accept legacy chain mode and always return the selected parts in playback order."""
+    if parts is None:
+        return ["main"] if no_intro_outro else list(SESSION_PARTS)
+    if not isinstance(parts, list) or not parts or any(part not in SESSION_PARTS for part in parts):
+        raise ValueError("Choose one or more of induction, main and awakener.")
+    if len(set(parts)) != len(parts):
+        raise ValueError("Choose each session part only once.")
+    return [part for part in SESSION_PARTS if part in parts]
+
+
+def section_part(name: str) -> SessionPart:
+    """Map brief headings, including the original style-specific names, to session parts."""
+    heading = re.sub(r"[^a-z]+", " ", name.lower()).strip()
+    if re.match(r"^(?:intro(?:duction)?|opening|framing|priming|induction)\b", heading):
+        return "induction"
+    if re.match(r"^(?:awakener|awakening|outro|closing|emergence|wake(?: ?up)?|wrap ?up|return to alertness)\b", heading):
+        return "awakener"
+    return "main"
+
+
+def parts_directive(parts: list[SessionPart], style: str) -> str:
+    lines = ["Session parts in order (include only these): " + ", ".join(parts) + "."]
+    if parts == ["main"]:
+        lines.append("Seamless chain mode. Omit the intro and outro.")
+    if "induction" in parts:
+        lines.append("Induction: guide attention inward with breath and relaxation, settling into focused calm.")
+    else:
+        lines.append("Omit induction, greetings, framing and priming. Begin directly in the first selected part.")
+    if "main" in parts:
+        lines.append(f"Main: {MAIN_CONTENT[style]}.")
+    else:
+        lines.append("Omit the main material entirely, including suggestions, mantras and identity statements.")
+    if "awakener" in parts:
+        lines.append("Awakener: gradually reorient to the room and finish fully alert at normal speed.")
+    else:
+        lines.append("Omit the awakener, emergence, closing and farewells. End on a natural pause for the next track.")
+    return "\n".join(lines)
+
+
+def check_script_parts(script: str, expected: list[SessionPart]) -> None:
+    """Retry a draft if its section headings contradict the requested structure."""
+    headings = re.findall(r"^\s*#+[ \t]*([^\r\n]+)", script, re.MULTILINE)
+    if not headings and len(expected) == 1:
+        # A single passage can be returned without a heading.
+        return
+    actual = []
+    for heading in headings:
+        part = section_part(heading)
+        if not actual or actual[-1] != part:
+            actual.append(part)
+    if actual != expected:
+        raise ValueError(f"Expected sections {', '.join(expected)}. Received {', '.join(actual) or 'no headings'}.")
 
 
 def resolve_length_preset(
@@ -94,8 +152,7 @@ def resolve_length_preset(
 
 def is_intro_or_outro_section(name: str) -> bool:
     """Return True if a section heading represents an opening intro or closing outro."""
-    cleaned = re.sub(r"[^a-zA-Z\s]+", " ", name).strip()
-    return bool(_INTRO_OUTRO_SECTION_RE.match(cleaned))
+    return section_part(name) != "main"
 
 
 def resolve_prompt_path(style: str = "classic", use_compact_prompt: bool = False) -> Path:
@@ -310,16 +367,19 @@ def apply_brief_options(
     brief: SessionBrief,
     length_key: str = "standard",
     no_intro_outro: bool = False,
+    parts: list[SessionPart] | None = None,
 ) -> SessionBrief:
-    """Scale section word budgets by length preset and optionally drop intro/outro sections."""
+    """Scale the brief and group selected sections in playback order."""
     _, preset = resolve_length_preset(length=length_key)
     scale = float(preset["brief_scale"])
-
-    sections = list(brief.sections)
-    if no_intro_outro:
-        core_only = [s for s in sections if not is_intro_or_outro_section(s.name)]
-        if core_only:
-            sections = core_only
+    sections = brief.sections
+    if parts is not None or no_intro_outro:
+        sections = []
+        for part in resolve_parts(parts, no_intro_outro):
+            matching = [s for s in brief.sections if section_part(s.name) == part]
+            if not matching:
+                raise ValueError(f"No {part} section in this brief. Add a '### {part}' heading or deselect it.")
+            sections.extend(matching)
 
     scaled = [
         BriefSection(
@@ -333,7 +393,8 @@ def apply_brief_options(
 
 
 def build_development_prompts(prompt: str, directions: str, style: str, length_key: str,
-                              no_intro_outro: bool, structured: bool) -> tuple[str, str]:
+                              no_intro_outro: bool, structured: bool,
+                              parts: list[SessionPart] | None = None) -> tuple[str, str]:
     """Develop notes for the writer, keeping script generation a separate decision."""
     system = (
         "You are a creative editor planning a narrated session for one speaker. "
@@ -360,22 +421,24 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
         "identity": "identity statements addressed to 'you', without asking for repetition",
     }
     user = f"Session style: {styles[style]}. Length: {length_key}."
-    if no_intro_outro:
-        user += " This is part of a chain. Omit the intro and outro."
+    user += "\n" + parts_directive(resolve_parts(parts, no_intro_outro), style)
+    if structured:
+        user += "\nPrefix each section heading with its part name. Preserve only selected sections."
     user += f"\n\nNotes:\n{prompt.strip()}"
     if directions.strip():
         user += f"\n\nNew directions:\n{directions.strip()}"
     return system, user
 
 
-def build_revision_prompt(script: str, directions: str, no_intro_outro: bool) -> str:
+def build_revision_prompt(script: str, directions: str, no_intro_outro: bool,
+                          parts: list[SessionPart] | None = None, style: str = "classic") -> str:
     return (
         "Revise the following existing script. Return the complete revised script, including "
         "unchanged passages. Keep the wording, length, order, section headings and delivery tags "
         "wherever the requested changes allow. Do not summarize or describe edits.\n\n"
         f"Existing script:\n{script.strip()}\n\n"
         f"Requested changes:\n{directions.strip()}\n"
-        + ("Omit the intro and outro for a seamless chain.\n" if no_intro_outro else "")
+        + parts_directive(resolve_parts(parts, no_intro_outro), style)
     )
 
 
@@ -384,7 +447,7 @@ def with_directions(prompt: str, directions: str | None) -> str:
         return prompt
     return (
         f"{prompt}\n\nNew creative directions for this session (override conflicting details "
-        f"in the original prompt, keep the required output format):\n{directions.strip()}"
+        f"in the original prompt, keep the selected session parts and required output format):\n{directions.strip()}"
     )
 
 
@@ -393,8 +456,9 @@ def build_freeform_user_prompt(
     style: str = "classic",
     length_key: str = "standard",
     no_intro_outro: bool = False,
+    parts: list[SessionPart] | None = None,
 ) -> str:
-    """Wrap a freeform prompt with explicit length, elaboration, and chain-mode directives."""
+    """Wrap a freeform prompt with the desired length and session structure."""
     key, preset = resolve_length_preset(length=length_key)
     norm_style = style.strip().lower() if style else "classic"
 
@@ -409,36 +473,15 @@ def build_freeform_user_prompt(
         ),
     ]
 
+    selected = resolve_parts(parts, no_intro_outro)
     if key == "short":
-        lines.append(
-            "- Concise pacing: keep every passage tight and focused. Combine phases into at most "
-            "2 or 3 compact sections (or 1–2 tight core cycles in chain mode) with crisp pauses "
-            "([pause 1] to [pause 3]) and wrap up once you reach ~240 spoken words."
-        )
-    elif key == "standard":
-        lines.append(
-            "- Elaborate creatively ('fill in the blanks'): do not just paraphrase the request briefly. "
-            "Flesh out the theme with cohesive sensory imagery, somatic ease, complementary angles, "
-            "and 2 to 3 distinct reinforcing rounds so the script reaches the full ~550-word target."
-        )
+        lines.append("Keep each selected part compact, with crisp pauses.")
     else:
-        lines.append(
-            "- Full-length expansion ('fill in the blanks'): develop each phase unhurriedly with rich "
-            "imagery, cascading variations, and multiple escalating rounds to reach ~1,150 spoken words."
-        )
+        lines.append("Flesh out the selected material with cohesive sensory imagery, natural pacing and varied detail.")
 
-    if no_intro_outro:
-        lines.append(
-            "- Seamless chain mode (NO intro, NO outro): omit ALL opening greetings, framing, induction, "
-            "closing remarks, farewells, and wake-up emergence. Start straight in the core material "
-            "(still beginning with [style: ...] and [speed ...] tags) and end cleanly on a core line "
-            "and pause tag so multiple audio files can be chained back-to-back."
-        )
-    elif norm_style == "identity":
-        lines.append(
-            "- Identity Imprint mode: speak purely in second person ('you are...', 'your mind is...'). "
-            "Do NOT ask the listener to repeat lines and do NOT use first-person 'I/my' mantras."
-        )
+    lines.append(parts_directive(selected, norm_style))
+    lines.append("Use exactly these section headings in order: " + ", ".join(f"# {p}" for p in selected)
+                 + ". Begin each section with [style: ...] and [speed ...] tags.")
 
     return "\n".join(lines)
 
@@ -447,46 +490,14 @@ def build_long_outline_prompts(
     prompt: str,
     style: str = "classic",
     no_intro_outro: bool = False,
+    parts: list[SessionPart] | None = None,
 ) -> tuple[str, str]:
-    """Build (system_prompt, user_prompt) to expand a brief freeform prompt into a ~1150-word plan."""
+    """Plan against the same section names and budgets used if planning fails."""
     norm_style = style.strip().lower() if style else "classic"
-    if no_intro_outro:
-        section_count = 4
-        if norm_style == "mantra":
-            arc_hint = (
-                "4 core mantra sections (e.g. mantra cycle one, mantra cycle two, "
-                "deliberate repetition, silent echo reinforcement) totaling ~1150 words. "
-                "Do NOT include framing, priming, intro, or closing sections."
-            )
-        elif norm_style == "identity":
-            arc_hint = (
-                "4 core identity-imprint sections (e.g. core identity waves, deeper mindset imprint, "
-                "daily practice, gentle reinforcement) totaling ~1150 words. "
-                "Do NOT include framing, intro, or closing sections."
-            )
-        else:
-            arc_hint = (
-                "4 core trance sections (e.g. deepener, core suggestions wave one, "
-                "core suggestions wave two, deep reinforcement) totaling ~1150 words. "
-                "Do NOT include induction, intro, emergence, or closing sections."
-            )
-    else:
-        section_count = 5
-        if norm_style == "mantra":
-            arc_hint = (
-                "5 sections (# framing ~180w, # priming ~140w, # mantra cycle one ~300w, "
-                "# mantra cycle two ~340w, # closing ~190w) totaling ~1150 words."
-            )
-        elif norm_style == "identity":
-            arc_hint = (
-                "5 sections (# framing ~160w, # identity foundation ~260w, # identity practice ~300w, "
-                "# deep reinforcement ~280w, # closing ~150w) totaling ~1150 words."
-            )
-        else:
-            arc_hint = (
-                "5 sections (# induction ~200w, # deepener ~240w, # core suggestions ~290w, "
-                "# reinforcement ~260w, # emergence ~160w) totaling ~1150 words."
-            )
+    selected = resolve_parts(parts, no_intro_outro)
+    template = build_fallback_long_brief(prompt, norm_style, parts=selected)
+    section_count = len(template.sections)
+    arc_hint = ", ".join(f"### {s.name} (~{s.target_words} words)" for s in template.sections)
 
     planner_system = (
         "You are a structured hypnosis session planner. Output ONLY a Markdown session brief "
@@ -498,7 +509,7 @@ def build_long_outline_prompts(
     planner_user = (
         f"Expand this user prompt into a rich, cohesive {section_count}-section Markdown brief for a LONG "
         f"(~10–12 minute, ~1,150 spoken words total) audio session in '{norm_style}' style.\n"
-        f"Structure: {arc_hint}\n"
+        f"{parts_directive(selected, norm_style)}\nUse these exact headings in order: {arc_hint}.\n"
         "Actively fill in the blanks: invent complementary sensory imagery, concrete psychological angles, "
         "and distinct escalating themes across sections so they build naturally without repeating each other.\n\n"
         f"User prompt:\n{prompt.strip()}"
@@ -510,10 +521,12 @@ def build_fallback_long_brief(
     prompt: str,
     style: str = "classic",
     no_intro_outro: bool = False,
+    parts: list[SessionPart] | None = None,
 ) -> SessionBrief:
     """Deterministic fallback multi-section brief totaling ~1150 words when outline parsing fails."""
     norm_style = style.strip().lower() if style else "classic"
     clean_prompt = prompt.strip()
+    selected = resolve_parts(parts, no_intro_outro)
 
     if norm_style == "mantra":
         core = [
@@ -522,25 +535,6 @@ def build_fallback_long_brief(
             BriefSection("reinforcement", 290, f"Return to the key themes of ({clean_prompt}) at [speed 0.8] and leave space to repeat them."),
             BriefSection("deep echo", 270, f"Close the core flow (or deepen the final round) with calm, assured repetition around ({clean_prompt}) so the phrases linger automatically."),
         ]
-        if not no_intro_outro:
-            sections = [
-                BriefSection("framing", 180, "Introduce the practice and invite a comfortable pace."),
-                BriefSection("priming", 140, "Invite the listener to repeat each line during the pauses."),
-                core[0],
-                core[1],
-                BriefSection("subconscious reinforcement", 260, core[2].instructions),
-                BriefSection("closing", 160, "Invite the listener to return to the exercise another day."),
-            ]
-            # Keep to 5 sections (~1150w)
-            sections = [
-                sections[0],
-                BriefSection("priming & mantra one", 280, f"Briefly settle attention, then lead the first mantra cycle around: {clean_prompt}."),
-                BriefSection("mantra cycle two", 290, core[1].instructions),
-                BriefSection("subconscious reinforcement", 240, core[2].instructions),
-                sections[-1],
-            ]
-        else:
-            sections = core
     elif norm_style == "identity":
         core = [
             BriefSection("identity foundation", 290, f"Begin defining the listener directly in second person ('you are...', 'your mind is...') based on: {clean_prompt}. No repetition cues."),
@@ -548,16 +542,6 @@ def build_fallback_long_brief(
             BriefSection("behavioral imprint", 290, f"Describe concrete everyday actions tied to: {clean_prompt}, with tight [pause 1.5]–[pause 2.5] cadence."),
             BriefSection("deep reinforcement", 270, f"Revisit the main traits at [speed 0.8] and suggest how to practice them."),
         ]
-        if not no_intro_outro:
-            sections = [
-                BriefSection("framing", 160, "Introduce the chosen traits and offer a moment to settle."),
-                core[0],
-                core[1],
-                BriefSection("deep reinforcement", 250, core[3].instructions),
-                BriefSection("closing", 150, "Close with a gentle reminder to practice these qualities."),
-            ]
-        else:
-            sections = core
     else:
         core = [
             BriefSection("deepener", 280, f"Guide a slow, unhurried deepening descent (e.g. staircase or waves of warmth) preparing the listener for: {clean_prompt}."),
@@ -565,16 +549,34 @@ def build_fallback_long_brief(
             BriefSection("core suggestions two", 300, f"Approach ({clean_prompt}) from fresh angles, layering emotional ease, mental quiet, and steady attention."),
             BriefSection("reinforcement", 270, f"Connect ({clean_prompt}) to a small, realistic habit the listener can practice."),
         ]
-        if not no_intro_outro:
-            sections = [
-                BriefSection("induction", 200, "Begin with a slow breath and a moment of quiet."),
-                BriefSection("deepener", 240, core[0].instructions),
-                BriefSection("core suggestions", 300, f"Develop rich, multi-layered suggestions around: {clean_prompt}."),
-                BriefSection("reinforcement", 250, core[3].instructions),
-                BriefSection("emergence", 160, "Count back up to five at normal speed and return attention to the room."),
-            ]
+
+    sections = []
+    if "induction" in selected:
+        if "main" in selected:
+            sections.append(BriefSection("induction", 200, "Settle the listener into relaxed, focused attention."))
         else:
-            sections = core
+            sections.extend([
+                BriefSection("induction - settling", 350, "Find a comfortable position and notice the breath."),
+                BriefSection("induction - relaxation", 400, "Slowly relax the body from head to toe."),
+                BriefSection("induction - focus", 400, "Narrow attention gently to a quiet sensory image."),
+            ])
+    if "main" in selected:
+        if len(selected) == 3:
+            core = [core[0], core[1], core[-1]]
+        sections.extend(core)
+    if "awakener" in selected:
+        if "main" not in selected:
+            sections.extend([
+                BriefSection("awakener - awareness", 400, "Gently bring attention back to breathing and physical sensations."),
+                BriefSection("awakener - movement", 400, "Gradually notice the room and invite gentle movement."),
+            ])
+        sections.append(BriefSection("awakener", 160 if "main" in selected else 350,
+                                     "Count up from one to five at [speed 1.0], returning to full alertness."))
+
+    # The length preset applies to the whole selected piece, even for one part.
+    scale = 1150 / sum(s.target_words for s in sections)
+    for section in sections:
+        section.target_words = round(section.target_words * scale)
 
     return SessionBrief(
         title="Extended Session",
@@ -590,46 +592,38 @@ def build_section_user_prompt(
     total_sections: int,
     prior_sections: list[tuple[str, str]],
     no_intro_outro: bool = False,
+    parts: list[SessionPart] | None = None,
+    style: str = "classic",
 ) -> str:
-    parts: list[str] = [
-        f"Session: {brief.title}",
-    ]
+    selected = resolve_parts(parts, no_intro_outro)
+    context = [f"Session: {brief.title}"]
     if brief.overall_notes:
-        parts.append(f"Overall session notes:\n{brief.overall_notes}")
+        context.append(f"Overall session notes:\n{brief.overall_notes}")
 
-    parts.append(
+    context.append(
         f"Section {section_index + 1} of {total_sections}: #{section.name}\n"
         f"Target spoken word count: approximately {section.target_words} words.\n"
         f"Section instructions:\n{section.instructions}"
     )
-
-    if no_intro_outro:
-        if section_index == 0:
-            parts.append(
-                "Seamless chain mode: omit any opening greeting, intro, framing, or induction. "
-                "Start directly in the core material after [style: ...] and [speed ...] tags."
-            )
-        elif section_index == total_sections - 1:
-            parts.append(
-                "Seamless chain mode: omit any closing remarks, goodbye, wrap-up, or wake-up emergence. "
-                "End cleanly on a core spoken line and pause tag so another track can follow seamlessly."
-            )
-        else:
-            parts.append("Seamless chain mode: stay purely in the core material with no intro or outro.")
+    context.append(parts_directive(selected, style))
+    context.append(f"Write only this section of the {section_part(section.name)} part. "
+                   "Do not include material from other parts, even if the notes request it.")
+    if section_index < total_sections - 1:
+        context.append("Leave the session open. No closing or final wake-up yet.")
 
     if prior_sections:
         ctx = summarize_previous_sections(prior_sections)
-        parts.append(
+        context.append(
             "Previously written sections (continue smoothly from here; do NOT repeat earlier sections):\n"
             f"---\n{ctx}\n---"
         )
 
-    parts.append(
+    context.append(
         f"Write ONLY the '# {section.name}' section now. "
         f"Start with '# {section.name}' followed by appropriate [style: ...] and [speed ...] tags. "
         "Follow every format rule strictly."
     )
-    return "\n\n".join(parts)
+    return "\n\n".join(context)
 
 
 def stream_section(
@@ -719,6 +713,12 @@ def stream_section(
     return final_text, chunk_count, elapsed
 
 
+def default_script_name(brief: Path, style: str, parts: list[SessionPart] | None) -> str:
+    if parts is None:
+        return f"{brief.stem}.txt"
+    return f"{brief.stem}_{style}_{'-'.join(resolve_parts(parts))}.txt"
+
+
 def generate_script(
     brief_path: Path,
     output_path: Path,
@@ -731,10 +731,11 @@ def generate_script(
     echo_stream: bool = False,
     length: str = "standard",
     no_intro_outro: bool = False,
+    parts: list[SessionPart] | None = None,
 ) -> Path:
     prompt_path = resolve_prompt_path(style=style, use_compact_prompt=use_compact_prompt)
     system_prompt = prompt_path.read_text(encoding="utf-8").strip()
-    brief = apply_brief_options(parse_brief(brief_path), length_key=length, no_intro_outro=no_intro_outro)
+    brief = apply_brief_options(parse_brief(brief_path), length_key=length, no_intro_outro=no_intro_outro, parts=parts)
 
     selected_sections = brief.sections
     if only_sections:
@@ -744,6 +745,7 @@ def generate_script(
             available = ", ".join(s.name for s in brief.sections)
             raise ValueError(f"Requested section(s) {only_sections} not found. Available: {available}")
 
+    selected_parts = list(dict.fromkeys(section_part(s.name) for s in selected_sections))
     print(f"Checking llama-server health at {base_url} ...")
     wait_for_server(base_url, timeout_s=server_timeout)
     print("llama-server is ready.")
@@ -759,7 +761,8 @@ def generate_script(
             section_index=idx,
             total_sections=len(selected_sections),
             prior_sections=generated,
-            no_intro_outro=no_intro_outro,
+            parts=selected_parts,
+            style=style,
         )
 
         section_text: str | None = None
@@ -779,6 +782,7 @@ def generate_script(
                     enable_thinking=enable_thinking,
                     echo_stream=echo_stream,
                 )
+                check_script_parts(text, [section_part(section.name)])
                 spoken_words = len(
                     [
                         w
@@ -846,7 +850,10 @@ def main() -> int:
         default="standard",
         help="Scale target length: short, standard, or long (default: standard)",
     )
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--parts", nargs="+", choices=SESSION_PARTS,
+                           help="Select one or more session parts in playback order")
+    selection.add_argument(
         "--no-intro-outro",
         action="store_true",
         help="Omit intro and outro sections for seamless chaining",
@@ -889,7 +896,11 @@ def main() -> int:
         print(f"ERROR: Brief not found: {args.brief}", file=sys.stderr)
         return 1
 
-    output_path = args.output or (SCRIPTS_DIR / f"{args.brief.stem}.txt")
+    parts = ["main"] if args.no_intro_outro else args.parts
+    try:
+        output_path = args.output or (SCRIPTS_DIR / default_script_name(args.brief, args.style, parts))
+    except ValueError as exc:
+        parser.error(str(exc))
     only_sections: list[str] | None = None
     if args.section:
         only_sections = []
@@ -908,7 +919,7 @@ def main() -> int:
             enable_thinking=args.enable_thinking,
             echo_stream=args.stream_print,
             length=args.length,
-            no_intro_outro=args.no_intro_outro,
+            parts=parts,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

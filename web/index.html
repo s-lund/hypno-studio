@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <header class="topbar">
@@ -70,6 +70,15 @@
         <p id="style-help" class="hint"></p>
       </div>
 
+      <div class="field" role="group" aria-labelledby="parts-label">
+        <div class="row"><label id="parts-label">Session parts</label><small>Choose one or more</small></div>
+        <div class="row session-parts">
+          <label class="check"><input type="checkbox" name="part" value="induction" checked />Induction</label>
+          <label class="check"><input type="checkbox" name="part" value="main" checked />Main</label>
+          <label class="check"><input type="checkbox" name="part" value="awakener" checked />Awakener</label>
+        </div>
+      </div>
+
       <div class="pair">
         <label>Length
           <select id="max-tokens">
@@ -116,7 +125,6 @@
         <summary>Writing options <span id="sysprompt-dirty" class="badge hidden">Unsaved edits</span></summary>
         <div class="stack">
           <label class="check"><input id="gen-auto-lint" type="checkbox" checked />Auto-fix generated tags and numbers</label>
-          <label class="check"><input id="gen-no-intro-outro" type="checkbox" />Skip intro and outro for chained sessions</label>
           <div class="row"><label for="sysprompt-input">System prompt</label><small id="sysprompt-style-badge"></small></div>
           <div class="row">
             <select id="sysprompt-variant" aria-label="System prompt variant">
@@ -366,6 +374,6 @@
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/static/review.js?v=8"></script>
   <script src="/static/writing.js?v=1"></script>
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>

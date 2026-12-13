@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from itertools import combinations
 from pathlib import Path
 from unittest import mock
 
@@ -37,6 +38,47 @@ def parse_sse_events(raw_text: str) -> list[tuple[str, dict]]:
 
 
 class TestHelpers(unittest.TestCase):
+    def test_all_session_part_combinations(self):
+        for style in gen_mod.SESSION_STYLES:
+            for count in range(1, 4):
+                for combination in combinations(gen_mod.SESSION_PARTS, count):
+                    with self.subTest(style=style, parts=combination):
+                        parts = list(combination)
+                        args = dict(style=style, parts=parts[::-1])
+                        headings = ", ".join(f"# {p}" for p in parts)
+                        for length in ("short", "standard"):
+                            prompt = gen_mod.build_freeform_user_prompt("Rain", length_key=length, **args)
+                            self.assertIn(f"headings in order: {headings}.", prompt)
+                            self.assertEqual("Omit induction" in prompt, "induction" not in parts)
+                            self.assertEqual("Omit the main" in prompt, "main" not in parts)
+                            self.assertEqual("Omit the awakener" in prompt, "awakener" not in parts)
+                        _, plan = gen_mod.build_long_outline_prompts("Rain", **args)
+                        fallback = gen_mod.build_fallback_long_brief("Rain", **args)
+                        roles = [gen_mod.section_part(s.name) for s in fallback.sections]
+                        self.assertEqual(list(dict.fromkeys(roles)), parts)
+                        self.assertAlmostEqual(sum(s.target_words for s in fallback.sections), 1150, delta=3)
+                        for section in fallback.sections:
+                            self.assertIn(f"### {section.name} (", plan)
+                        name = gen_mod.default_script_name(Path("rain.md"), **args)
+                        self.assertEqual(name, f"rain_{style}_{'-'.join(parts)}.txt")
+
+    def test_brief_part_aliases_and_missing_part(self):
+        brief = gen_mod.parse_brief(ROOT / "briefs" / "daily_mantras.md")
+        selected = gen_mod.apply_brief_options(brief, parts=["awakener", "induction"])
+        self.assertEqual([s.name for s in selected.sections], ["framing", "priming", "closing"])
+        with self.assertRaisesRegex(ValueError, "No main section"):
+            gen_mod.apply_brief_options(selected, parts=["main"])
+        self.assertEqual(gen_mod.section_part("1. Induction - settling"), "induction")
+        self.assertEqual(gen_mod.section_part("Wake-up"), "awakener")
+        self.assertEqual(gen_mod.section_part("Awakener - movement"), "awakener")
+
+    def test_wrong_or_missing_parts_are_rejected(self):
+        gen_mod.check_script_parts("# framing\nSettle.\n# priming\nFocus.\n# main\nRain.", ["induction", "main"])
+        for draft in ("# main\nRain.\n# closing\nWake.", "# induction\nSettle.", "Rain.",
+                      "# main\nRain.\n# induction\nSettle."):
+            with self.assertRaisesRegex(ValueError, "Expected sections"):
+                gen_mod.check_script_parts(draft, ["induction", "main"])
+
     def test_studio_and_cli_decode_utf8_event_stream_without_charset(self) -> None:
         expected = "how it works — one comfortable “café”…"
         event = json.dumps({"choices": [{"delta": {"content": expected}}]}, ensure_ascii=False)
@@ -146,6 +188,35 @@ class TestAppAPI(unittest.TestCase):
 
         r_js = self.client.get("/static/app.js")
         self.assertEqual(r_js.status_code, 200)
+
+    def test_saved_part_selection_and_legacy_prompts(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(app_mod, "SAVED_PROMPTS_DIR", Path(td)):
+            body = dict(name="Rain", prompt="Rain", style="identity", parts=["awakener", "main"])
+            saved = self.client.post("/api/prompts/save", json=body).json()
+            self.assertEqual(saved["parts"], ["main", "awakener"])
+            self.assertEqual(saved["prompts"][0]["parts"], saved["parts"])
+            self.assertEqual(self.client.get("/api/prompts/Rain.json").json()["parts"], saved["parts"])
+            for chain, expected in ((True, ["main"]), (False, list(gen_mod.SESSION_PARTS))):
+                (Path(td) / "old.json").write_text(json.dumps({"no_intro_outro": chain}))
+                self.assertEqual(self.client.get("/api/prompts/old.json").json()["parts"], expected)
+            for parts in ([], ["main", "main"], ["other"], None):
+                invalid = dict(body, parts=parts, system_prompt="Format")
+                for url in ("/api/prompts/save", "/api/generate"):
+                    self.assertEqual(self.client.post(url, json=invalid).status_code, 422)
+
+    def test_selected_parts_reach_generation_and_writing_tools(self):
+        body = dict(prompt="Rain", parts=["awakener", "main"], system_prompt="Format",
+                    style="identity", llm="qwen4", profile="speed", directions="Quiet")
+        for url in ("/api/generate", "/api/prompts/develop", "/api/scripts/revise"):
+            _, calls = self.writing_job(url, dict(body, script="Rain."), "# main\nGentle rain.\n# awakener\nWake.")
+            self.assertIn("include only these): main, awakener.", calls[0]["user_prompt"])
+        brief = (ROOT / "briefs" / "evening_calm.md").read_text(encoding="utf-8")
+        result, calls = self.writing_job("/api/generate", dict(body, prompt=brief, parts=["induction", "main"]),
+                                         "Gentle rain.")
+        self.assertEqual(result["parts"], ["induction", "main"])
+        self.assertEqual(len(calls), 4)
+        self.assertNotIn("# emergence", result["script"])
+        self.assertTrue(all("Omit the awakener" in call["user_prompt"] for call in calls))
 
     def test_status_keeps_legacy_voice_subset_and_lists_models(self) -> None:
         with tempfile.TemporaryDirectory() as td:
