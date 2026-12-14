@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field, PrivateAttr, model_validator
 import generate as gen_mod
 import lint as lint_mod
 import run_session as session_mod
+import script_review
 import session_builder as builder
 import model_catalog as catalog
 import vocal_echo
@@ -416,6 +417,7 @@ def stream_chat_completion(
     cancel_event: threading.Event,
     on_token: Any,
     enable_thinking: bool = False,
+    response_schema: dict[str, Any] | None = None,
 ) -> tuple[str, int, float]:
     """Stream one completion from llama-server with loop guard and cancellation."""
     url = f"{base_url.rstrip('/')}/v1/chat/completions"
@@ -431,6 +433,10 @@ def stream_chat_completion(
     }
     if not enable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
+    if response_schema is not None:
+        payload["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": "script_review", "schema": response_schema,
+        }}
 
     t0 = time.monotonic()
     collected: list[str] = []
@@ -755,17 +761,24 @@ class PipelineManager:
             raise HTTPException(409, f"Stop the external server at {self.llm_base_url} first. Studio can only unload its own model.")
         return self.get_vram()
 
-    def start_generate_job(self, req: GenerateRequest | DevelopPromptRequest | ReviseScriptRequest) -> JobState:
+    def start_generate_job(self, req: WritingJob) -> JobState:
         job = self._acquire_job("generate")
         thread = threading.Thread(target=self._run_generate, args=(job, req), daemon=True)
         thread.start()
         return job
 
-    def _run_generate(self, job: JobState, req: GenerateRequest | DevelopPromptRequest | ReviseScriptRequest) -> None:
+    def _run_generate(self, job: JobState, req: WritingJob) -> None:
         try:
             self.ensure_llama_running(job, req.llm, req.profile)
             job.emit("status", {"vram": self.get_vram(), "loaded_llm": req.llm, "llm_managed": self.owns_llm(),
                                 "parked_tts": self.speech.engine if self.speech.parked else None})
+            if isinstance(req, ScriptReviewRequest):
+                result = self._review_script(job, req)
+                job.stage = "Writing review complete"
+                job.progress = 1.0
+                job.finish("done", result=result)
+                return
+
             length_key, _ = gen_mod.resolve_length_preset(
                 length=req.length,
                 max_tokens=req.max_tokens,
@@ -838,6 +851,21 @@ class PipelineManager:
             job.finish("error", error=str(exc))
         finally:
             self._release_job(job)
+
+    def _review_script(self, job: JobState, req: ScriptReviewRequest) -> dict[str, Any]:
+        target = req.regenerate
+        job.stage = f"Finding another wording for line {target.line}…" if target else "Reviewing the writing…"
+        job.emit("status", {"stage": job.stage})
+        system, user = script_review.prompts(req.script, req.style, req.parts, target)
+        schema = script_review.Alternative if target else script_review.Report
+        text, _, _ = stream_chat_completion(
+            base_url=self.llm_base_url, system_prompt=req.personalize(system), user_prompt=user,
+            max_tokens=512 if target else 3072, cancel_event=job.cancel_event,
+            on_token=lambda _: None, response_schema=schema.model_json_schema(),
+        )
+        if job.cancel_event.is_set():
+            raise InterruptedError("Writing review cancelled.")
+        return script_review.read_result(text, req.script, target)
 
     def _generate_from_prompt(self, job: JobState, req: GenerateRequest, length_key: str) -> tuple[str, str]:
         brief = None if req.mode == "freeform" else try_parse_structured_brief(req.prompt)
@@ -1662,6 +1690,23 @@ class ReviseScriptRequest(ScriptRequest):
     directions: str = Field(pattern=r"\S")
 
 
+class ScriptReviewRequest(WritingRequest):
+    script: str
+    regenerate: script_review.Suggestion | None = None
+
+    @model_validator(mode="after")
+    def validate_script(self):
+        lines = self.script.split("\n")
+        if not any(map(script_review.spoken, lines)):
+            raise ValueError("Enter at least one spoken line to review.")
+        if self.regenerate:
+            script_review.check_target(lines, self.regenerate)
+        return self
+
+
+WritingJob = GenerateRequest | DevelopPromptRequest | ReviseScriptRequest | ScriptReviewRequest
+
+
 class LintRequest(BaseModel):
     script: str
 
@@ -2022,7 +2067,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "stats": compute_script_stats(fixed),
         }
 
-    def start_writing(request: Request, req: WritingRequest) -> dict[str, Any]:
+    def start_writing(request: Request, req: WritingJob) -> dict[str, Any]:
         if local_writer(request):
             req._global_rules = mgr.preferences.read().rules
         job = mgr.start_generate_job(req)
@@ -2038,6 +2083,10 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.post("/api/scripts/revise")
     def api_revise_script(request: Request, req: ReviseScriptRequest) -> dict[str, Any]:
+        return start_writing(request, req)
+
+    @application.post("/api/scripts/review")
+    def api_review_script(request: Request, req: ScriptReviewRequest) -> dict[str, Any]:
         return start_writing(request, req)
 
     @application.post("/api/render")

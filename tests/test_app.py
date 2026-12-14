@@ -616,6 +616,67 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(load.call_args.args[1:], (body["llm"], body["profile"]))
         return events[-1][1]["result"], [c.kwargs for c in completion.call_args_list]
 
+    def test_review_writing_uses_session_and_matches_exact_occurrences(self):
+        body = dict(script="# Main\nEase.\n\n[pause 2]\n  Ease.  \nWake up!\n", style="mantra", parts=["main"],
+                    llm="gemma4", profile="background", session_rules=[
+                        dict(id=str(uuid.uuid4()), kind="prefer", text="Use gentle rain")])
+        first = dict(line=5, original="Ease.", category="phrasing", reason="Use a complete phrase.",
+                     replacement="I feel at ease.")
+        last = dict(line=6, original="Wake up!", category="ending", reason="There is no awakener.",
+                    replacement="I rest here.")
+        invalid = [dict(first, line=4, original="[pause 2]"), dict(first, line=1, original="# Main"),
+                   dict(first, line=10), dict(first, line=2, original="Ease!"), dict(first, line=True),
+                   dict(first, line=2, replacement="One\nTwo"), dict(first, line=2, replacement="[speed 1]"),
+                   dict(first, line=2, replacement="Ease."), dict(first, line=2, replacement="# Notes")]
+        for item in invalid:
+            with self.assertRaises(ValueError):
+                app_mod.script_review.read_result(json.dumps({"suggestions": [item]}), body["script"], None)
+        response = json.dumps({"suggestions": [last, first, first, *invalid[:3]]})
+        with mock.patch.object(self.mgr, "ensure_llama_running") as load, \
+             mock.patch.object(self.mgr, "get_vram", return_value=None), \
+             mock.patch.object(app_mod, "stream_chat_completion", return_value=(response, 10, 0.1)) as model:
+            start = self.client.post("/api/scripts/review", json=body)
+            self.assertEqual(start.status_code, 200, start.text)
+            events = parse_sse_events(self.client.get(f"/api/jobs/{start.json()['job_id']}/events").text)
+        self.assertEqual(events[-1], ("done", {"result": {"suggestions": [first, last], "skipped": 4}, "error": None}))
+        self.assertFalse(any(t == "token" for t, _ in events))
+        self.assertEqual(load.call_args.args[1:], ("gemma4", "background"))
+        args = model.call_args.kwargs
+        self.assertIn("Use gentle rain", args["system_prompt"])
+        self.assertIn("first-person mantras", args["user_prompt"])
+        self.assertIn("Omit the awakener", args["user_prompt"])
+        self.assertIn("4: [pause 2]\n5: Ease.", args["user_prompt"])
+        self.assertIn("suggestions", args["response_schema"]["properties"])
+
+    def test_writing_review_regeneration_only_returns_target_line(self):
+        item = dict(line=2, original="Breathe.", category="repetition", reason="Echoes the first line.",
+                    replacement="Let the air out.")
+        url = "/api/scripts/review"
+        for script in ("  ", "# Main\n[pause 2]\n", "Breathe.\nChanged."):
+            self.assertEqual(self.client.post(url, json=dict(script=script, regenerate=item)).status_code, 422)
+        req = app_mod.ScriptReviewRequest(script="Breathe.\nBreathe.", regenerate=item)
+        alternative = "Exhale gently."
+        with mock.patch.object(self.mgr, "ensure_llama_running"), \
+             mock.patch.object(self.mgr, "get_vram", return_value=None), \
+             mock.patch.object(app_mod, "stream_chat_completion",
+                               return_value=(json.dumps(dict(replacement=alternative)), 10, 0.1)) as model:
+            job = self.mgr._acquire_job("generate")
+            self.assertEqual(self.client.post(url, json=dict(script=req.script)).status_code, 409)
+            self.mgr._run_generate(job, req)
+            self.assertEqual(job.result["suggestions"], [dict(item, replacement=alternative)])
+            self.assertIn(item["replacement"], model.call_args.kwargs["user_prompt"])
+            self.assertEqual(list(model.call_args.kwargs["response_schema"]["properties"]), ["replacement"])
+            job = self.mgr._acquire_job("generate")
+            job.cancel_event.set()
+            self.mgr._run_generate(job, req)
+            self.assertEqual(job.status, "cancelled")
+            self.assertIsNone(self.mgr.get_active_job())
+        for response in ("{}", "invalid", json.dumps(dict(replacement=item["replacement"])),
+                         json.dumps(dict(replacement="Two\nlines")), json.dumps(dict(replacement="[voice a]"))):
+            with self.assertRaises(ValueError):
+                app_mod.script_review.read_result(response, req.script, req.regenerate)
+        self.assertEqual(app_mod.script_review.read_result('{"suggestions":[]}', req.script, None)["suggestions"], [])
+
     def test_expansion_targets_are_independent_of_duration_and_briefs(self):
         body = dict(prompt="Rain", llm="qwen4", profile="speed", length="long")
         for level, target in [("light", "4–6"), ("balanced", "8–12"), ("creative", "15–20")]:

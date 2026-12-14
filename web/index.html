@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
   <header class="topbar">
@@ -177,7 +177,10 @@
         <textarea id="script-input" aria-label="Script editor" spellcheck="true" rows="17" placeholder="Your script will appear here as it’s written.&#10;&#10;You can also paste a script or open a saved one. Use one spoken phrase per line."></textarea>
         <div class="row editor-foot">
           <div id="script-stats">0 lines · 0 words</div>
-          <button class="btn writing-action" id="revise-script" disabled>Revise script</button>
+          <div class="row">
+            <button class="btn writing-action" id="review-writing" title="Check wording, flow, pacing and the ending with the local text model" disabled>Review writing</button>
+            <button class="btn writing-action" id="revise-script" disabled>Revise script</button>
+          </div>
         </div>
       </div>
       <div class="field passage">
@@ -458,6 +461,45 @@
     </form>
   </dialog>
   <footer>All processing stays on this computer. Studio reuses the speech model until it’s idle or you generate new text.</footer>
+  <dialog id="quality-dialog" aria-labelledby="quality-title">
+    <div class="row">
+      <h2 id="quality-title">Writing review</h2>
+      <button class="btn" id="quality-close" autofocus>Close</button>
+    </div>
+    <p class="hint" id="quality-context"></p>
+    <div class="row">
+      <span class="spinner" id="quality-spinner" hidden></span>
+      <p class="grow" id="quality-status" role="status"></p>
+      <button class="text-btn" id="quality-again">Review again</button>
+    </div>
+    <div id="quality-list"></div>
+    <p class="hint"><strong>Accept</strong> updates the editor immediately. You can undo each decision here. Use <strong>Save script</strong> to keep your edits.</p>
+  </dialog>
+
+  <template id="quality-item">
+    <article>
+      <div class="row">
+        <h3></h3>
+        <span class="decision"></span>
+      </div>
+      <p class="reason"></p>
+      <div class="comparison">
+        <div><small>Original</small><p class="original"></p></div>
+        <div><small>Suggested</small><p class="replacement"></p></div>
+      </div>
+      <div class="row">
+        <button class="text-btn context" aria-expanded="false">Show context</button>
+        <div class="row actions">
+          <button class="btn regenerate">Regenerate</button>
+          <button class="btn reject">Reject</button>
+          <button class="btn accept">Accept</button>
+        </div>
+        <button class="btn undo" hidden>Undo</button>
+      </div>
+      <pre hidden></pre>
+    </article>
+  </template>
+
   <dialog id="writing-dialog" aria-labelledby="writing-title">
     <div class="row">
       <h2 id="writing-title">Revise script</h2>
@@ -545,6 +587,7 @@
   <script src="/static/builder.js?v=1"></script>
   <script src="/static/preferences.js?v=1"></script>
   <script src="/static/writing.js?v=2"></script>
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/script-review.js?v=1"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

@@ -56,6 +56,18 @@ Both script paths use the current writing options and style. **Use script** puts
 
 Studio keeps the original prompt text and format with new generated scripts, including after script edits and revisions. **Save script** and audio exports write a matching `scripts/<name>.prompt.json` when a prompt is known. Saved reviews also keep this information. These copies stay local and independent of the prompt library. Older files and pasted scripts without a recorded prompt can still be revised directly.
 
+### Review the writing
+
+Set **Session style** and **Session parts** to match the script, including when you paste or load one. Click **Review writing** under the editor. The selected local text model reads the whole script in a separate pass. It checks for accidental repetition, abrupt transitions, conflicting instructions, shifts in imagery or perspective, awkward spoken phrasing, uneven pacing and an ending that conflicts with the session. For example, it looks for a return to alertness only when **Awakener** is selected. It treats deliberate mantra repetition as part of the style.
+
+The review shows up to eight suggestions, each with a reason and a proposed replacement for one spoken line. **Show context** reveals nearby lines and tags.
+
+- **Accept** updates just that occurrence in the editor. Headings, blank lines, delivery tags and other occurrences stay in place.
+- **Reject** dismisses the suggestion. **Undo** reverses either decision.
+- **Regenerate** asks for a different replacement for that finding using the current script. Other decisions stay in place.
+
+Close and reopen **Review writing** to continue in the same tab. **Review again** runs a fresh pass on the edited text. **Restore** in the editor returns to the script from before the accepted edits. Use **Save script** to keep your changes. Reloading the page clears the review. Reviewing never starts a render or modifies an existing audio review.
+
 ### My preferences
 
 Select text in a prompt, draft or script and choose **Avoid this**, **Prefer this** or **Include this**. Edit the selection into a short rule and save it. In a draft, **Save & try again** reruns the original source with the new rule. Discarding the draft leaves the rule in place. Studio only remembers preferences you explicitly save.
@@ -64,7 +76,7 @@ Select text in a prompt, draft or script and choose **Avoid this**, **Prefer thi
 - **Include** asks for something when relevant. **Prefer** gives a softer suggestion. Exclusions take priority, followed by session directions, inclusions and preferences.
 - Open **My preferences** to add, edit, disable or delete rules. **Pause here** suspends one global rule in this tab. Pauses and **This tab only** rules last across drafts until you refresh or close the tab.
 
-Global rules apply to local Studio prompt development, script generation (including outlines and individual sections) and revision. The CLI and audio renderer do not read them. On Windows, Studio stores the profile as plain text in `%LOCALAPPDATA%\HypnoStudio\writing_preferences.json`, outside the project. Anyone with access to that account or local Studio instance may be able to read it. Use the default loopback address. The system prompt editor saves local overrides in `prompts/`.
+Global rules apply to local Studio prompt development, script generation (including outlines and individual sections), writing review and revision. The CLI and audio renderer do not read them. On Windows, Studio stores the profile as plain text in `%LOCALAPPDATA%\HypnoStudio\writing_preferences.json`, outside the project. Anyone with access to that account or local Studio instance may be able to read it. Use the default loopback address. The system prompt editor saves local overrides in `prompts/`.
 
 Studio sends active rules to the local model separately from your notes and omits the rule list from saved prompts, script metadata and reviews. Generated text can still reflect or repeat a rule. Check the content before sharing it.
 
@@ -248,4 +260,4 @@ After cloning, enable the extra checks with `git config --local core.hooksPath .
 
 These are local path checks. They can be bypassed and cannot recognize personal text pasted into source files. Ignoring files does not remove older copies from history. Keep a separate private backup before switching to an older branch, cleaning ignored files, or moving the project.
 
-Run the automated checks with `.\.venv\Scripts\python.exe -m unittest discover -s tests`. The tests use temporary files and simulated model calls. Run `node --test tests/test_preferences.cjs` to check exact wording matches.
+Run the automated checks with `.\.venv\Scripts\python.exe -m unittest discover -s tests`. The tests use temporary files and simulated model calls. Run `node --test tests/test_preferences.cjs tests/test_script_review.cjs` to check exact wording matches and script edits.

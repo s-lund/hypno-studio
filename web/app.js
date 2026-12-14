@@ -73,6 +73,7 @@
     develop: document.getElementById("develop-prompt"),
     restorePrompt: document.getElementById("restore-prompt"),
     revise: document.getElementById("revise-script"),
+    reviewWriting: document.getElementById("review-writing"),
     reviseMix: document.getElementById("revise-mix"),
 
     sysPromptStyleBadge: document.getElementById("sysprompt-style-badge"),
@@ -356,6 +357,7 @@
     builder.lock(waiting);
     qualityMode.disabled = waiting;
     els.generateBtn.disabled = waiting || !llm?.ready;
+    els.reviewWriting.disabled = els.generateBtn.disabled;
     developOptions.disabled = els.develop.disabled = els.revise.disabled = els.reviseMix.disabled = els.generateBtn.disabled;
     els.renderBtn.disabled = waiting || !engine?.ready || !selectedVoice();
     els.previewSelection.disabled = els.renderBtn.disabled;
@@ -1342,7 +1344,7 @@
     }
   });
 
-  async function runWriting(develop, source, directions, handlers) {
+  function runWriting(develop, source, directions, handlers) {
     const {style, max_tokens, length, parts} = getCurrentPromptState();
     const body = {llm: els.llm.value, profile: els.profile.value, style, max_tokens, length, parts,
       directions, ...preferences.request(), ...(source.script ? {script: source.script} : source.original)};
@@ -1352,6 +1354,11 @@
       body.system_prompt = els.sysPromptInput.value.trim();
       body.auto_lint = els.genAutoLint.checked;
     }
+    const message = directions === undefined ? "Script ready. Review the text and choose a voice." : "Draft ready.";
+    return startWritingJob(url, body, handlers, message);
+  }
+
+  async function startWritingJob(url, body, handlers, message) {
     clearLog();
     setBusy(true);
     showActivity("Starting local writing session…");
@@ -1360,7 +1367,7 @@
       subscribeJob(job_id, {
         ...handlers,
         onDone(result) {
-          showActivity(directions === undefined ? "Script ready. Review the text and choose a voice." : "Draft ready.", 1, "done");
+          showActivity(message, 1, "done");
           handlers.onDone(result);
         },
       });
@@ -1446,6 +1453,32 @@
 
   els.revise.addEventListener("click", () => revise(false));
   els.reviseMix.addEventListener("click", () => revise(true));
+
+  const openScriptReview = createScriptReview({
+    snapshot: () => ({...scriptSnapshot(), restore: els.undo.classList.contains("hidden") ? null : state.previousScript}),
+    cancel: () => els.cancelJobBtn.click(),
+    run(body, handlers) {
+      startWritingJob("/api/scripts/review", body, handlers, "Writing review ready.");
+    },
+    apply(text, {restore, ...previous}) {
+      state.previousScript = text === previous.script ? restore : previous;
+      els.undo.classList.toggle("hidden", !state.previousScript);
+      els.scriptInput.value = text;
+      showLintBanner(null);
+      updateScriptStatsLocal();
+    },
+  });
+  els.reviewWriting.addEventListener("click", () => {
+    if (!els.scriptInput.value.trim()) {
+      showToast("Enter a script to review first.", "error");
+      els.scriptInput.focus();
+      return;
+    }
+    openScriptReview(writingOptions().context, {
+      llm: els.llm.value, profile: els.profile.value, style: state.selectedStyle,
+      parts: selectedParts(), ...preferences.request(),
+    });
+  });
 
   els.generateBtn.addEventListener("click", () => {
     const original = currentPrompt();
