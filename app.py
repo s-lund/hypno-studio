@@ -44,7 +44,7 @@ from studio_files import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 WEB_DIR = PROJECT_ROOT / "web"
-PROMPTS_DIR = PROJECT_ROOT / "prompts"
+EXAMPLES_DIR = PROJECT_ROOT / "examples"
 SAVED_PROMPTS_DIR = PROJECT_ROOT / "saved_prompts"
 SAVED_REVIEWS_DIR = PROJECT_ROOT / "saved_reviews"
 BRIEFS_DIR = PROJECT_ROOT / "briefs"
@@ -79,31 +79,6 @@ SESSION_STYLES: list[dict[str, str]] = [
     },
 ]
 SESSION_STYLE_IDS: set[str] = {s["id"] for s in SESSION_STYLES}
-
-SYSTEM_PROMPT_FILES: dict[str, Path] = {
-    "full": PROMPTS_DIR / "system_prompt.txt",
-    "compact": PROMPTS_DIR / "system_prompt_compact.txt",
-    "mantra_full": PROMPTS_DIR / "system_prompt_mantra.txt",
-    "mantra_compact": PROMPTS_DIR / "system_prompt_mantra_compact.txt",
-    "identity_full": PROMPTS_DIR / "system_prompt_identity.txt",
-    "identity_compact": PROMPTS_DIR / "system_prompt_identity_compact.txt",
-}
-
-
-def system_prompt_key(style: str, variant: str) -> str:
-    norm_style = style.strip().lower()
-    norm_variant = variant.strip().lower()
-    if norm_style not in SESSION_STYLE_IDS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported style '{style}'. Allowed styles: {', '.join(sorted(SESSION_STYLE_IDS))}.",
-        )
-    if norm_variant not in ("full", "compact"):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported variant '{variant}'. Allowed variants: full, compact.",
-        )
-    return norm_variant if norm_style == "classic" else f"{norm_style}_{norm_variant}"
 
 _SETTINGS_LOCK = threading.RLock()
 
@@ -394,10 +369,10 @@ def list_saved_prompts() -> list[dict[str, Any]]:
 
 
 def list_files_sorted(directory: Path, suffix: str) -> list[dict[str, Any]]:
-    if not directory.exists():
-        return []
+    # Local files take precedence over the shipped examples.
+    paths = {p.name: p for root in (EXAMPLES_DIR, directory) for p in root.glob(f"*{suffix}")}
     items = []
-    for path in sorted(directory.glob(f"*{suffix}"), key=lambda p: p.name.lower()):
+    for path in sorted(paths.values(), key=lambda p: p.name.lower()):
         if path.is_file():
             items.append(
                 {
@@ -409,7 +384,7 @@ def list_files_sorted(directory: Path, suffix: str) -> list[dict[str, Any]]:
     return items
 
 
-def resolve_safe_child(directory: Path, filename: str) -> Path:
+def resolve_safe_child(directory: Path, filename: str, *, example_suffix: str | None = None) -> Path:
     """Resolve a filename inside directory, rejecting path traversal."""
     if not filename or Path(filename).name != filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
@@ -420,6 +395,8 @@ def resolve_safe_child(directory: Path, filename: str) -> Path:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid file path.") from exc
     if not target.is_file():
+        if example_suffix and target.suffix.lower() == example_suffix:
+            return resolve_safe_child(EXAMPLES_DIR, filename)
         raise HTTPException(status_code=404, detail=f"File not found: {filename}")
     return target
 
@@ -1703,9 +1680,8 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         style: Literal["classic", "mantra", "identity"] = Query(default="classic"),
         variant: Literal["full", "compact"] = Query(default="full"),
     ) -> dict[str, Any]:
-        key = system_prompt_key(style, variant)
-        path = SYSTEM_PROMPT_FILES.get(key)
-        if path is None or not path.exists():
+        path = gen_mod.resolve_prompt_path(style, variant == "compact")
+        if not path.is_file():
             raise HTTPException(status_code=404, detail=f"System prompt file not found for {style}/{variant}.")
         return {
             "style": style,
@@ -1718,10 +1694,9 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
     def api_save_system_prompt(req: SaveSystemPromptRequest) -> dict[str, Any]:
         if not req.content.strip():
             raise HTTPException(status_code=400, detail="System prompt cannot be empty.")
-        key = system_prompt_key(req.style, req.variant)
-        path = SYSTEM_PROMPT_FILES.get(key)
-        if path is None:
-            raise HTTPException(status_code=404, detail=f"System prompt file not configured for {req.style}/{req.variant}.")
+        path = gen_mod.local_prompt_path(req.style, req.variant == "compact")
+        if path.is_symlink() or path.parent.resolve() != gen_mod.PROMPTS_DIR.absolute():
+            raise HTTPException(400, "Invalid local prompt path.")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(req.content.rstrip() + "\n", encoding="utf-8")
         return {"saved": True, "style": req.style, "variant": req.variant, "path": str(path)}
@@ -1806,7 +1781,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.get("/api/briefs/{filename}")
     def api_load_brief(filename: str) -> dict[str, Any]:
-        path = resolve_safe_child(BRIEFS_DIR, filename)
+        path = resolve_safe_child(BRIEFS_DIR, filename, example_suffix=".md")
         return {
             "filename": path.name,
             "stem": path.stem,
@@ -1815,7 +1790,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.get("/api/scripts/{filename}")
     def api_load_script(filename: str) -> dict[str, Any]:
-        path = resolve_safe_child(SCRIPTS_DIR, filename)
+        path = resolve_safe_child(SCRIPTS_DIR, filename, example_suffix=".txt")
         if path.suffix.lower() != ".txt":
             raise HTTPException(400, "Expected a text script.")
         content = path.read_text(encoding="utf-8")

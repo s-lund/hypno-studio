@@ -1,0 +1,10 @@
+# voice check
+[style: Speak clearly in a friendly, conversational voice.]
+[speed 1.0]
+A small bird lands on the windowsill.
+[pause 1]
+It tilts its head and listens.
+[pause 2]
+[style: Slow down and soften the last few words.]
+[speed 0.9]
+Then it flies back to the trees.

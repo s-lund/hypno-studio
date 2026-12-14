@@ -64,7 +64,7 @@ Select text in a prompt, draft or script and choose **Avoid this**, **Prefer thi
 - **Include** asks for something when relevant. **Prefer** gives a softer suggestion. Exclusions take priority, followed by session directions, inclusions and preferences.
 - Open **My preferences** to add, edit, disable or delete rules. **Pause here** suspends one global rule in this tab. Pauses and **This tab only** rules last across drafts until you refresh or close the tab.
 
-Global rules apply to local Studio prompt development, script generation (including outlines and individual sections) and revision. The CLI and audio renderer do not read them. On Windows, Studio stores the profile as plain text in `%LOCALAPPDATA%\HypnoStudio\writing_preferences.json`, outside the project. Anyone with access to that account or local Studio instance may be able to read it. Use the default loopback address. Keep personal rules out of the system prompt editor, which writes to Git-tracked templates.
+Global rules apply to local Studio prompt development, script generation (including outlines and individual sections) and revision. The CLI and audio renderer do not read them. On Windows, Studio stores the profile as plain text in `%LOCALAPPDATA%\HypnoStudio\writing_preferences.json`, outside the project. Anyone with access to that account or local Studio instance may be able to read it. Use the default loopback address. The system prompt editor saves local overrides in `prompts/`.
 
 Studio sends active rules to the local model separately from your notes and omits the rule list from saved prompts, script metadata and reviews. Generated text can still reflect or repeat a rule. Check the content before sharing it.
 
@@ -97,7 +97,7 @@ Studio automatically saves each review, including retakes and your selections. A
 
 Reviews live in `saved_reviews/` and reference the speech cache. Studio checks the audio when you reopen a review and before export. If a clip is missing or changed, choose another take or regenerate that line and select the new take. A missing mix can be exported again from intact clips without speech synthesis.
 
-Word checks use the local Whisper `base.en` model. If it is unavailable Studio continues with audio checks and displays a warning. To download it once, run `python render.py scripts/test_10lines.txt --check` with the main environment active and the GPU available. Keep `cache/reviews/` (line previews and transcripts) and the raw WAVs in `cache/` (originals and retakes) for reviews you want to resume.
+Word checks use the local Whisper `base.en` model. If it is unavailable Studio continues with audio checks and displays a warning. To download it once, run `python render.py examples/voice_check.txt --check` with the main environment active and the GPU available. Keep `cache/reviews/` (line previews and transcripts) and the raw WAVs in `cache/` (originals and retakes) for reviews you want to resume.
 
 ### Add or repair models
 
@@ -154,17 +154,17 @@ Activate the main environment and run a complete session. You can mix either tex
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
-python run_session.py briefs/evening_calm.md --llm qwen4 --tts chatterbox --voice builtin --flac
-python run_session.py briefs/daily_mantras.md --style mantra --voice serena --reverb
+python run_session.py examples/morning_pause.md --llm qwen4 --tts chatterbox --voice builtin --flac
+python run_session.py examples/daily_focus.md --style mantra --voice serena --reverb
 ```
 
 To render an existing script, skip generation. Get an imported voice's ID with `--list-voices`.
 
 ```powershell
 python render.py --tts chatterbox --list-voices
-python render.py scripts/evening_calm.txt --tts turbo --profile speed
-python run_session.py scripts/evening_calm.txt --only render --tts chatterbox --exaggeration 0.4 --cfg-weight 0.35
-python render.py scripts/evening_calm.txt --tts qwen3 --voice ryan --bed binaural --beat 6 --reverb
+python render.py examples/voice_check.txt --tts turbo --profile speed
+python run_session.py examples/voice_check.txt --only render --tts chatterbox --exaggeration 0.4 --cfg-weight 0.35
+python render.py examples/voice_check.txt --tts qwen3 --voice ryan --bed binaural --beat 6 --reverb
 ```
 
 Both `render.py` and `run_session.py` require `--echo` to enable the effect. Use `--echo` alone for long repeats or `--echo --echo-delay-ms 40 --echo-db -23 --echo-repeats 3` for the short preset.
@@ -174,8 +174,8 @@ Both `generate.py` and `run_session.py` accept `--parts` followed by one or more
 For manual generation, start `.\start_llm.ps1 -Model qwen4` or `.\start_llm.ps1 -Model gemma4` in a separate terminal. In the activated environment run
 
 ```powershell
-python generate.py briefs/evening_calm.md --parts induction main --compact
-python lint.py scripts/evening_calm_classic_induction-main.txt
+python generate.py examples/morning_pause.md --parts induction main --compact
+python lint.py scripts/morning_pause_classic_induction-main.txt
 ```
 
 Stop the manual server with Ctrl+C before using speech. Studio can reuse a matching external server for generation and only stops servers it started. Direct `render.py` calls leave GPU management to you.
@@ -206,7 +206,7 @@ The default targets an RTX 5060 Ti with 16 GB of VRAM and 128 GB of system RAM.
 
 By default Studio keeps a speech worker for five minutes after synthesis or moving speech into RAM. It shares the worker between previews and renders. Use `.\start_app.ps1 -TtsIdleSeconds 60` for one minute or `-TtsIdleSeconds 0` to release GPU memory after every job. Standalone CLI processes always exit after the job. Unload Studio's model before starting a separate GPU application.
 
-Balanced mode processes up to four distinct clips concurrently and reuses duplicate clips at the same speed. Use `python render.py scripts/evening_calm.txt --cache-only` for a remix that must never load a model. This stops if a line is missing from the cache.
+Balanced mode processes up to four distinct clips concurrently and reuses duplicate clips at the same speed. Use `python render.py examples/voice_check.txt --cache-only` for a remix that must never load a model. This stops if a line is missing from the cache.
 
 With Studio idle and its model unloaded, you can recalibrate text generation using the activated main environment.
 
@@ -219,6 +219,14 @@ The first command reports results for Qwen4. The second runs both models and sav
 
 To change the memory allowance without repeating the benchmark, use the saved results. For example, `python tune.py --llm gemma4 --min-free-mib 1024 --reuse --apply` allows 1 GiB of measured headroom. Rerun the benchmark without `--reuse` if you change hardware or your usual desktop workload. Desktop GPU use can fluctuate after the model loads. The minimum applies to benchmark samples only.
 
-Studio stores briefs in `briefs/`, prompt versions in `saved_prompts/`, scripts in `scripts/` and finished audio in `output/` by default. Built-in prompt templates live in `prompts/`. Keep a separate copy of personal files when moving the project.
+## Keeping personal content out of Git
+
+Studio and the CLI load local system prompts from `prompts/` before using the neutral templates in `defaults/`. **Save to file** writes only to `prompts/`. Move a local override outside the project to restore its default. Studio also lists the sample briefs and script in `examples/`. Local files with matching names take priority.
+
+Keep personal briefs in `briefs/`, scripts in `scripts/`, saved prompts in `saved_prompts/`, reviews in `saved_reviews/`, reference recordings in `voices/` and renders in `output/`. Git ignores those directories, the cache, settings, and common text, JSON and audio exports. Keep custom CLI output inside these folders or outside the checkout. The shipped defaults, examples, documentation, tests and source code are tracked. Never paste personal material into them or commit messages.
+
+After cloning, enable the extra checks with `git config --local core.hooksPath .githooks` once the Python environment is ready. This replaces any existing hooks path for this checkout. Run `git hook run pre-commit` to check the index. The hooks reject ignored paths in the index and in outgoing commits, even if a later commit removes them. New branches and tags are checked back to the root, so a branch with older private files in its history can be blocked.
+
+These are local path checks. They can be bypassed and cannot recognize personal text pasted into source files. Ignoring files does not remove older copies from history. Keep a separate private backup before switching to an older branch, cleaning ignored files, or moving the project.
 
 Run the automated checks with `.\.venv\Scripts\python.exe -m unittest discover -s tests`. The tests use temporary files and simulated model calls. Run `node --test tests/test_preferences.cjs` to check exact wording matches.

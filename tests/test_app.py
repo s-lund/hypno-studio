@@ -64,7 +64,7 @@ class TestHelpers(unittest.TestCase):
                         self.assertEqual(name, f"rain_{style}_{'-'.join(parts)}.txt")
 
     def test_brief_part_aliases_and_missing_part(self):
-        brief = gen_mod.parse_brief(ROOT / "briefs" / "daily_mantras.md")
+        brief = gen_mod.parse_brief(ROOT / "examples" / "daily_focus.md")
         selected = gen_mod.apply_brief_options(brief, parts=["awakener", "induction"])
         self.assertEqual([s.name for s in selected.sections], ["framing", "priming", "closing"])
         with self.assertRaisesRegex(ValueError, "No main section"):
@@ -110,21 +110,40 @@ class TestHelpers(unittest.TestCase):
         freeform = "Write a calm 5-minute relaxation session about warm rain."
         self.assertIsNone(app_mod.try_parse_structured_brief(freeform))
 
-        brief_text = (ROOT / "briefs" / "evening_calm.md").read_text(encoding="utf-8")
+        brief_text = (ROOT / "examples" / "morning_pause.md").read_text(encoding="utf-8")
         parsed = app_mod.try_parse_structured_brief(brief_text)
         self.assertIsNotNone(parsed)
         assert parsed is not None
         self.assertGreaterEqual(len(parsed.sections), 3)
 
-        mantra_brief_text = (ROOT / "briefs" / "daily_mantras.md").read_text(encoding="utf-8")
+        mantra_brief_text = (ROOT / "examples" / "daily_focus.md").read_text(encoding="utf-8")
         parsed_mantra = app_mod.try_parse_structured_brief(mantra_brief_text)
         self.assertIsNotNone(parsed_mantra)
         assert parsed_mantra is not None
         self.assertGreaterEqual(len(parsed_mantra.sections), 4)
 
-    def test_prompt_path_validation(self):
+    def test_generate_prompt_path_resolution_and_prompt_contents(self) -> None:
         with self.assertRaises(ValueError):
             gen_mod.resolve_prompt_path("unknown")
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gen_mod, "PROMPTS_DIR", Path(td)):
+            for style in gen_mod.SESSION_STYLES:
+                for compact in (False, True):
+                    with self.subTest(style=style, compact=compact):
+                        path = gen_mod.resolve_prompt_path(style, compact)
+                        self.assertEqual(path.parent, ROOT / "defaults")
+                        text = path.read_text(encoding="utf-8")
+                        self.assertIn("[style:", text)
+                        self.assertIn("[speed", text)
+                        self.assertIn("[pause", text)
+                        if style == "mantra":
+                            self.assertIn("first-person", text)
+                            self.assertIn("repetition", text)
+                        if style == "identity":
+                            self.assertIn("you are", text)
+                            self.assertIn("second person", text)
+                        _, example = text.split("## Example of correct format", 1)
+                        _, fixes, warnings, errors = lint_mod.lint_script(example.strip())
+                        self.assertEqual((fixes, warnings, errors), ([], [], []))
 
     def test_length_presets_brief_scaling_and_no_intro_outro(self) -> None:
         self.assertEqual(gen_mod.resolve_length_preset(max_tokens=1536)[0], "short")
@@ -146,7 +165,7 @@ class TestHelpers(unittest.TestCase):
         self.assertIn("550 spoken words", std_prompt)
         self.assertNotIn("Seamless chain mode", std_prompt)
 
-        brief = gen_mod.parse_brief(ROOT / "briefs" / "evening_calm.md")
+        brief = gen_mod.parse_brief(ROOT / "examples" / "morning_pause.md")
         base_total = sum(s.target_words for s in brief.sections)
 
         short_brief = gen_mod.apply_brief_options(brief, length_key="short", no_intro_outro=False)
@@ -213,7 +232,7 @@ class TestAppAPI(unittest.TestCase):
         for url in ("/api/generate", "/api/prompts/develop", "/api/scripts/revise"):
             _, calls = self.writing_job(url, dict(body, script="Rain."), "# main\nGentle rain.\n# awakener\nWake.")
             self.assertIn("include only these): main, awakener.", calls[0]["user_prompt"])
-        brief = (ROOT / "briefs" / "evening_calm.md").read_text(encoding="utf-8")
+        brief = (ROOT / "examples" / "morning_pause.md").read_text(encoding="utf-8")
         result, calls = self.writing_job("/api/generate", dict(body, prompt=brief, parts=["induction", "main"]),
                                          "Gentle rain.")
         self.assertEqual(result["parts"], ["induction", "main"])
@@ -330,71 +349,36 @@ class TestAppAPI(unittest.TestCase):
 
     def test_system_prompt_read_and_save(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tmp_full = Path(td) / "system_prompt.txt"
-            tmp_compact = Path(td) / "system_prompt_compact.txt"
-            tmp_mantra_full = Path(td) / "system_prompt_mantra.txt"
-            tmp_mantra_compact = Path(td) / "system_prompt_mantra_compact.txt"
-            tmp_identity_full = Path(td) / "system_prompt_identity.txt"
-            tmp_identity_compact = Path(td) / "system_prompt_identity_compact.txt"
-            tmp_full.write_text("Full prompt v1\n", encoding="utf-8")
-            tmp_compact.write_text("Compact prompt v1\n", encoding="utf-8")
-            tmp_mantra_full.write_text("Mantra full v1\n", encoding="utf-8")
-            tmp_mantra_compact.write_text("Mantra compact v1\n", encoding="utf-8")
-            tmp_identity_full.write_text("Identity full v1\n", encoding="utf-8")
-            tmp_identity_compact.write_text("Identity compact v1\n", encoding="utf-8")
-
-            with mock.patch.dict(
-                app_mod.SYSTEM_PROMPT_FILES,
-                {
-                    "full": tmp_full,
-                    "compact": tmp_compact,
-                    "mantra_full": tmp_mantra_full,
-                    "mantra_compact": tmp_mantra_compact,
-                    "identity_full": tmp_identity_full,
-                    "identity_compact": tmp_identity_compact,
-                },
-                clear=True,
-            ):
-                r1 = self.client.get("/api/system-prompt?variant=full")
-                self.assertEqual(r1.status_code, 200)
-                self.assertEqual(r1.json()["style"], "classic")
-                self.assertEqual(r1.json()["content"], "Full prompt v1\n")
-
-                r2 = self.client.put(
-                    "/api/system-prompt",
-                    json={"variant": "full", "content": "Edited full prompt"},
-                )
-                self.assertEqual(r2.status_code, 200)
-                self.assertEqual(tmp_full.read_text(encoding="utf-8"), "Edited full prompt\n")
-
-                r3 = self.client.get("/api/system-prompt?variant=compact")
-                self.assertEqual(r3.json()["content"], "Compact prompt v1\n")
-
-                r4 = self.client.get("/api/system-prompt?style=mantra&variant=full")
-                self.assertEqual(r4.status_code, 200)
-                self.assertEqual(r4.json()["style"], "mantra")
-                self.assertEqual(r4.json()["content"], "Mantra full v1\n")
-
-                r5 = self.client.put(
-                    "/api/system-prompt",
-                    json={"style": "mantra", "variant": "compact", "content": "Edited mantra compact"},
-                )
-                self.assertEqual(r5.status_code, 200)
-                self.assertEqual(r5.json()["style"], "mantra")
-                self.assertEqual(tmp_mantra_compact.read_text(encoding="utf-8"), "Edited mantra compact\n")
-
-                r_id = self.client.get("/api/system-prompt?style=identity&variant=full")
-                self.assertEqual(r_id.status_code, 200)
-                self.assertEqual(r_id.json()["style"], "identity")
-                self.assertEqual(r_id.json()["content"], "Identity full v1\n")
-
-                r6 = self.client.get("/api/system-prompt?style=invalid&variant=full")
-                self.assertEqual(r6.status_code, 422)
+            prompts = Path(td) / "prompts"
+            with mock.patch.object(gen_mod, "PROMPTS_DIR", prompts):
+                for style in gen_mod.SESSION_STYLES:
+                    for variant in ("full", "compact"):
+                        params = {"style": style, "variant": variant}
+                        compact = variant == "compact"
+                        default = gen_mod.resolve_prompt_path(style, compact)
+                        self.assertEqual(default.parent, ROOT / "defaults")
+                        original = default.read_text(encoding="utf-8")
+                        url = "/api/system-prompt"
+                        self.assertEqual(self.client.get(url, params=params).json()["content"], original)
+                        value = f"Local {style} {variant}"
+                        saved = self.client.put(url, json=dict(params, content=value))
+                        self.assertEqual(saved.status_code, 200)
+                        override = gen_mod.resolve_prompt_path(style, compact)
+                        self.assertEqual(override, prompts / default.name)
+                        self.assertEqual(override.read_text(encoding="utf-8"), value + "\n")
+                        self.assertEqual(self.client.get(url, params=params).json()["content"], value + "\n")
+                        self.assertEqual(default.read_text(encoding="utf-8"), original)
+                self.assertEqual(self.client.get("/api/system-prompt?style=invalid").status_code, 422)
 
     def test_load_brief_and_path_traversal_blocked(self) -> None:
-        r_ok = self.client.get("/api/briefs/evening_calm.md")
-        self.assertEqual(r_ok.status_code, 200)
-        self.assertIn("Evening Calm", r_ok.json()["content"])
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(app_mod, "BRIEFS_DIR", Path(td)):
+            url = "/api/briefs/morning_pause.md"
+            self.assertIn("Morning Pause", self.client.get(url).json()["content"])
+            (Path(td) / "morning_pause.md").write_text("Local brief", encoding="utf-8")
+            self.assertEqual(self.client.get(url).json()["content"], "Local brief")
+            names = [entry["filename"] for entry in app_mod.list_files_sorted(Path(td), ".md")]
+            self.assertEqual(names.count("morning_pause.md"), 1)
+            self.assertEqual(self.client.get("/api/briefs/voice_check.txt").status_code, 404)
 
         r_bad = self.client.get("/api/briefs/..%5CREADME.md")
         self.assertEqual(r_bad.status_code, 400)
@@ -514,8 +498,33 @@ class TestAppAPI(unittest.TestCase):
             "stray_recording.mp3",
             "stray_audio.wav",
             "stray_audio.flac",
+            "briefs/evening_calm.md",
+            "briefs/daily_mantras.md",
+            "scripts/evening_calm.txt",
+            "prompts/system_prompt.txt",
+            "prompts/system_prompt_mantra.txt",
+            "prompts/system_prompt_identity.txt",
+            "prompts/system_prompt_identity_compact.txt",
+            "studio_settings.tmp",
+            "scratch/notes.md",
+            "scratch/session.txt",
+            "scratch/session.prompt.json",
+            "scratch/chunks.json",
+            "scratch/sample.aac",
+            "voices/reference.wav",
         ]
-        for rel_path in must_ignore:
+        proc = subprocess.run(
+            ["git", "check-ignore", "--no-index", "--stdin", "-z"], cwd=ROOT, capture_output=True,
+            input=("\0".join(must_ignore) + "\0").encode(), check=True,
+        )
+        self.assertEqual(set(proc.stdout.decode().rstrip("\0").split("\0")), set(must_ignore))
+        must_track = [
+            "examples/morning_pause.md",
+            "examples/daily_focus.md",
+            "examples/voice_check.txt",
+            *(f"defaults/{path.name}" for path in (ROOT / "defaults").glob("system_prompt*.txt")),
+        ]
+        for rel_path in must_track:
             proc = subprocess.run(
                 ["git", "check-ignore", "--no-index", rel_path],
                 cwd=str(ROOT),
@@ -523,12 +532,11 @@ class TestAppAPI(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(
+            self.assertNotEqual(
                 proc.returncode,
                 0,
-                f"Expected '{rel_path}' to be gitignored, but git check-ignore returned {proc.returncode}",
+                f"Expected built-in file '{rel_path}' to remain tracked (not ignored)",
             )
-
 
     def test_lint_repairs_corrupted_punctuation_and_preserves_unicode(self) -> None:
         phrase = "“It’s quiet…” — ‘breathe’"

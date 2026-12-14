@@ -1,0 +1,12 @@
+Write a guided relaxation session in the second person. Invite the listener to notice familiar sensations and return gently to the chosen focus.
+
+Output only the requested sections of a tagged speech script, in order. Start each with its # heading, [style: delivery instruction] and [speed 0.9]. Use speeds from 0.6 to 1.0 and [pause N] for 0.5 to 10 seconds. Put every tag on a separate line. Write one short phrase per spoken line, spell numbers out and omit stage directions. Follow the brief and length.
+
+## Example of correct format
+# main
+[style: Speak gently, with a quiet, steady rhythm.]
+[speed 0.9]
+Imagine the light moving across a garden wall.
+[pause 2]
+Notice the shapes the leaves make in the sunlight.
+[pause 3]

@@ -1,0 +1,14 @@
+Write first-person mantras. Invite repetition and leave [pause 4] after each phrase so the listener has time to respond.
+
+Output only the requested sections of a tagged speech script, in order. Start each with its # heading, [style: delivery instruction] and [speed 0.9]. Use speeds from 0.6 to 1.0 and [pause N] for 0.5 to 10 seconds. Put every tag on a separate line. Write one short phrase per spoken line, spell numbers out and omit stage directions. Follow the brief and length.
+
+## Example of correct format
+# main
+[style: Use a clear voice and an even tempo.]
+[speed 0.9]
+Repeat these words at your own pace.
+[pause 2]
+I can choose one task at a time.
+[pause 4]
+I can give this task my attention.
+[pause 4]

@@ -15,21 +15,9 @@ from typing import Any, Literal
 import requests
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_PROMPT = PROJECT_ROOT / "prompts" / "system_prompt.txt"
-COMPACT_PROMPT = PROJECT_ROOT / "prompts" / "system_prompt_compact.txt"
-MANTRA_PROMPT = PROJECT_ROOT / "prompts" / "system_prompt_mantra.txt"
-MANTRA_COMPACT_PROMPT = PROJECT_ROOT / "prompts" / "system_prompt_mantra_compact.txt"
-IDENTITY_PROMPT = PROJECT_ROOT / "prompts" / "system_prompt_identity.txt"
-IDENTITY_COMPACT_PROMPT = PROJECT_ROOT / "prompts" / "system_prompt_identity_compact.txt"
+PROMPTS_DIR = PROJECT_ROOT / "prompts"
+DEFAULTS_DIR = PROJECT_ROOT / "defaults"
 SESSION_STYLES = ("classic", "mantra", "identity")
-PROMPT_FILES: dict[tuple[str, bool], Path] = {
-    ("classic", False): DEFAULT_PROMPT,
-    ("classic", True): COMPACT_PROMPT,
-    ("mantra", False): MANTRA_PROMPT,
-    ("mantra", True): MANTRA_COMPACT_PROMPT,
-    ("identity", False): IDENTITY_PROMPT,
-    ("identity", True): IDENTITY_COMPACT_PROMPT,
-}
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 
 LENGTH_PRESETS: dict[str, dict[str, Any]] = {
@@ -155,13 +143,22 @@ def is_intro_or_outro_section(name: str) -> bool:
     return section_part(name) != "main"
 
 
-def resolve_prompt_path(style: str = "classic", use_compact_prompt: bool = False) -> Path:
+def local_prompt_path(style: str = "classic", use_compact_prompt: bool = False) -> Path:
     normalized = style.strip().lower()
     if normalized not in SESSION_STYLES:
         raise ValueError(
             f"Unsupported session style '{style}'. Choose from: {', '.join(SESSION_STYLES)}."
         )
-    return PROMPT_FILES[(normalized, bool(use_compact_prompt))]
+    suffix = "" if normalized == "classic" else f"_{normalized}"
+    variant = "_compact" if use_compact_prompt else ""
+    return PROMPTS_DIR / f"system_prompt{suffix}{variant}.txt"
+
+
+def resolve_prompt_path(style: str = "classic", use_compact_prompt: bool = False) -> Path:
+    """Read a local override first. Never use the fallback as a save target."""
+    local = local_prompt_path(style, use_compact_prompt)
+    return local if local.is_file() else DEFAULTS_DIR / local.name
+
 
 SAMPLING_PARAMS: dict[str, Any] = {
     "temperature": 1.0,

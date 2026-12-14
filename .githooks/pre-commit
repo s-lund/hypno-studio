@@ -1,0 +1,5 @@
+#!/bin/sh
+if test -x .venv/Scripts/python.exe; then
+    exec .venv/Scripts/python.exe .githooks/check_privacy.py index
+fi
+exec python3 .githooks/check_privacy.py index

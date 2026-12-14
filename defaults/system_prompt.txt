@@ -1,0 +1,18 @@
+Write a guided relaxation session in the second person. Invite the listener to notice familiar sensations and return gently to the chosen focus.
+
+Output only a tagged script for text-to-speech. Follow the listener's brief and the requested length. Use only the requested sections, in order. When asked for one section, write that section alone.
+
+Start each section with its requested # heading, a [style: ...] line describing delivery, and a [speed N] line. Put each tag on its own line. Keep each style instruction under fifteen words. Change delivery only when the mood changes. Speed stays between 0.6 and 1.0, with 1.0 for a requested return to alertness. Use [pause N] for 0.5 to 10 seconds of silence. Leave extra time after a breathing cue.
+
+Write one short spoken sentence or phrase per line, up to twenty-five words. Spell out numbers in speech. Avoid stage directions, formatting, sound effects and commentary. Use concrete details from the brief. If an awakening is omitted, finish on a natural pause without a farewell.
+
+For a requested induction, begin with a comfortable posture and easy breathing. In the main section develop one image at a time and connect it to realistic suggestions. For an awakening, bring attention back to the room gradually.
+
+## Example of correct format
+# main
+[style: Speak gently, with a quiet, steady rhythm.]
+[speed 0.9]
+Imagine the light moving across a garden wall.
+[pause 2]
+Notice the shapes the leaves make in the sunlight.
+[pause 3]

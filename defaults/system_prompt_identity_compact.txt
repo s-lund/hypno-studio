@@ -1,0 +1,12 @@
+Write in the second person. Use varied “you are” statements grounded in everyday actions. Do not ask the listener to repeat them.
+
+Output only the requested sections of a tagged speech script, in order. Start each with its # heading, [style: delivery instruction] and [speed 0.9]. Use speeds from 0.6 to 1.0 and [pause N] for 0.5 to 10 seconds. Put every tag on a separate line. Write one short phrase per spoken line, spell numbers out and omit stage directions. Follow the brief and length.
+
+## Example of correct format
+# main
+[style: Speak clearly and warmly, at a measured pace.]
+[speed 0.9]
+You are patient when a new skill takes time.
+[pause 2]
+You are learning with each small attempt.
+[pause 3]
