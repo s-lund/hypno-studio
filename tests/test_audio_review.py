@@ -82,6 +82,7 @@ class ReviewWorkflow(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.manager = app.PipelineManager()
+        self.enterContext(patch.object(app.builder, "ROOT", self.root / "sessions"))
         self.enterContext(patch.object(app, "SCRIPTS_DIR", self.root / "scripts"))
         self.enterContext(patch.object(app, "SAVED_REVIEWS_DIR", self.root / "reviews"))
         self.enterContext(patch.object(render, "CACHE_DIR", self.root / "cache"))
@@ -131,6 +132,95 @@ class ReviewWorkflow(unittest.TestCase):
         return self.run_job("/api/render", script=(
             "[voice ryan]\n[style: Gently.]\n[speed 0.9]\nClouds.\n[pause 2]\nClouds.\n\nBlue sky."
         ), output_dir=str(self.root), filename="test", review="quick", auto_lint=False)
+
+    def test_session_preserves_selected_takes_and_independent_dry_recordings(self):
+        review = self.initial()["review"]
+        url = "/api/reviews/" + review["id"]
+        take = self.run_job(url, action="retake", lines=[2])["review"]["lines"][0]
+        self.assertEqual(self.client.put(url + "/selection", json={"line": 2, "take": take["take"]}).status_code, 200)
+        saved = self.run_job("/api/builder/sections", review_id=review["id"], name="Clouds", kind="main")["section"]
+        self.assertIn("--cache-only", self.commands[-1])
+        self.assertAlmostEqual(saved["duration"], 6.2)
+        self.assertEqual(self.client.get("/api/builder/sections/" + saved["id"]).headers["content-type"], "audio/wav")
+        # A later review change and cache eviction must leave the saved recording intact.
+        self.client.put(url + "/selection", json={"line": 2, "take": ""})
+        for path in render.CACHE_DIR.glob("*.wav"):
+            path.unlink()
+        intro = self.run_job("/api/builder/sections", name="Start", kind="induction", editor={
+            "filename": "unused", "script": "Begin.", "bed": "pink", "echo": True, "export_flac": True,
+        })["section"]
+        self.assertEqual(intro["duration"], 1)
+        self.assertEqual(len(self.calls), 4)
+        project = dict(name="Session", entries=[
+            {"section": intro["id"], "pause": 0.3}, {"section": saved["id"], "repeats": 2, "repeat_pause": 0.7}
+        ], output_dir=str(self.root), export_flac=True)
+        response = self.client.post("/api/builder/projects", json=project)
+        self.assertEqual(response.status_code, 200, response.text)
+        listing = self.client.get("/api/builder").json()
+        self.assertEqual(len(listing["sections"]), 2)
+        restored = listing["projects"][0]
+        self.assertEqual(restored, response.json())
+        self.assertEqual(self.client.post("/api/builder/projects", json=restored).status_code, 200)
+        self.assertEqual(self.client.post("/api/builder/projects", json=restored).status_code, 409)
+
+        mix = "/api/builder/mix"
+        preview = self.run_job(mix, **restored, preview=True)
+        self.assertAlmostEqual(preview["duration"], 18.7)
+        self.assertEqual(self.client.get(preview["audio_url"]).status_code, 200)
+        self.assertFalse((self.root / "Session.mp3").exists())
+        result = self.run_job(mix, **restored)
+        self.assertAlmostEqual(result["duration"], 15.1)
+        audio = np.frombuffer(Path(result["output_mp3"]).read_bytes(), dtype=np.float32)
+        for seconds, expected in [(0.5, 0.4), (1.3, 0), (1.8, 0.1), (3, 0), (5, 0.3),
+                                  (7, 0.2), (8, 0), (8.9, 0.1), (11.8, 0.3), (14.9, 0)]:
+            self.assertAlmostEqual(audio[round(seconds * 24000)], expected, places=4)
+        self.assertTrue((self.root / "Session.flac").is_file())
+        with patch.object(render, "generate_bed", wraps=render.generate_bed) as bed:
+            copy = self.run_job(mix, **{**restored, "bed": "binaural", "echo": "short"})
+            self.assertEqual(copy["filename"], "Session-2.mp3")
+            bed.assert_called_once()
+            self.assertEqual(bed.call_args.args[0], len(audio) + 2880)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_session_rejects_bad_sources_and_missing_or_changed_audio(self):
+        sections = "/api/builder/sections"
+        for data in ({}, {"review_id": "../bad"}, {"review_id": "f" * 32, "editor": {"script": "A", "filename": "B"}}):
+            self.assertEqual(self.client.post(sections, json=dict(name="A", kind="main", **data)).status_code, 422)
+        saved = self.run_job(sections, name="Test", kind="main", editor={"script": "A.", "filename": "A"})["section"]
+        row = dict(section=saved["id"])
+        for invalid in (dict(repeats=0), dict(pause=-1), dict(section="../bad")):
+            bad = dict(name="Mix", entries=[{**row, **invalid}])
+            self.assertEqual(self.client.post("/api/builder/mix", json=bad).status_code, 422)
+        project = app.builder.MixRequest(name="Mix", entries=[row], output_dir=str(self.root))
+        with self.assertRaisesRegex(ValueError, "another section"):
+            app.builder.assemble(project.model_copy(update={"preview": True}), lambda *_: None)
+        wav = app.builder.recording(saved["id"])
+        wav.write_bytes(b"changed")
+        job = self.manager._acquire_job("render")
+        self.manager._run_render(job, project, "session")
+        self.assertEqual(job.status, "error")
+        self.assertIn("Audio changed", job.error)
+        self.assertFalse((self.root / "Mix.mp3").exists())
+        wav.unlink()
+        self.assertEqual(self.client.post("/api/builder/projects", json=project.model_dump()).status_code, 409)
+
+    def test_session_cancel_during_encode_discards_both_files(self):
+        source = self.run_job("/api/builder/sections", name="Test", kind="main",
+                              editor={"script": "A.", "filename": "test"})["section"]
+        project = app.builder.MixRequest(name="Mix", entries=[{"section": source["id"]}],
+                                         output_dir=str(self.root), export_flac=True)
+        job = self.manager._acquire_job("render")
+
+        def cancel(audio, sr, mp3_path, **kwargs):
+            self.export(audio, sr, mp3_path, **kwargs)
+            self.manager.cancel_job(job.id)
+
+        with patch.object(render, "export_normalized", side_effect=cancel):
+            self.manager._run_render(job, project, "session")
+        self.assertEqual(job.status, "cancelled")
+        self.assertFalse(list(self.root.glob("Mix.*")))
+        self.assertFalse(list(self.root.rglob(".studio-*")))
+        self.assertTrue(app.builder.recording(source["id"]).is_file())
 
     def test_retake_isolated_occurrence_and_cache_only_revision(self):
         result = self.initial()

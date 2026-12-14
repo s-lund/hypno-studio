@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field, PrivateAttr, model_validator
 import generate as gen_mod
 import lint as lint_mod
 import run_session as session_mod
+import session_builder as builder
 import model_catalog as catalog
 import vocal_echo
 import writing_preferences as prefs
@@ -576,6 +577,7 @@ class PipelineManager:
         self._tokens_by_path: dict[Path, str] = {}
         self._reviews: dict[str, AudioReview] = {}
         self._preview: tuple[str, bytes] | None = None
+        self._transition_preview: tuple[str, bytes] | None = None
 
     def get_vram(self) -> dict[str, int] | None:
         vram = session_mod.query_vram_mib()
@@ -1217,10 +1219,33 @@ class PipelineManager:
         return review, {"id": review_id, "lines": lines, "warning": review.warning,
                         "settings": review.request.model_dump()}
 
-    def _run_render(self, job: JobState, req: RenderRequest, action="render", review_id=None, variants=None) -> None:
+    def start_section(self, source: builder.NewSection) -> JobState:
+        with self._lock:
+            if source.review_id:
+                req = self._get_review(source.review_id).request
+            else:
+                req = source.editor
+                req.voice = validate_voice(req.tts, (req.voice or "").strip() or get_default_voice(req.tts))
+            req = req.model_copy(update={"review": "off", "export_flac": False})
+            job = self._acquire_job("render")
+            threading.Thread(target=self._run_render, args=(job, req, "section"),
+                             kwargs={"section": source}, daemon=True).start()
+            return job
+
+    def start_session(self, req: builder.MixRequest) -> JobState:
+        job = self._acquire_job("render")
+        threading.Thread(target=self._run_render, args=(job, req, "session"), daemon=True).start()
+        return job
+
+    def _run_render(self, job: JobState, req: RenderRequest | builder.MixRequest,
+                    action="render", review_id=None, variants=None, section=None) -> None:
         try:
             with ExitStack() as staging:
-                result = self._render_audio(job, req, staging, action, review_id or job.id, variants or {})
+                if action == "session":
+                    result = self._mix_session(job, req)
+                else:
+                    result = self._render_audio(job, req, staging, action, review_id or job.id,
+                                                variants or {}, section)
             job.progress = 1.0
             job.finish("done", result=result)
         except InterruptedError as exc:
@@ -1230,7 +1255,42 @@ class PipelineManager:
         finally:
             self._release_job(job)
 
-    def _render_audio(self, job, req, staging, action, review_id, variants):
+    @staticmethod
+    def _begin_publish(job):
+        # A late Cancel must not report a completed set as cancelled.
+        with job.lock:
+            if job.cancel_event.is_set():
+                raise InterruptedError("Render cancelled by user.")
+            job.publishing = True
+
+    def _mix_session(self, job, req):
+        def progress(stage, fraction):
+            if job.cancel_event.is_set():
+                raise InterruptedError("Session cancelled.")
+            job.stage, job.progress = stage, fraction
+            job.emit("status", {"stage": stage, "progress": fraction})
+
+        directory, stem = None, "transitions"
+        if not req.preview:
+            directory, stem, _ = export_name(req.name, req.output_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".studio-", dir=directory) as tmp:
+            output = Path(tmp) / f"{stem}.mp3"
+            duration = builder.mix(req, output, progress)
+            self._begin_publish(job)
+            if req.preview:
+                token = uuid.uuid4().hex
+                self._transition_preview = (token, output.read_bytes())
+                return {"audio_url": f"/api/builder/preview/{token}", "duration": duration}
+            target = directory / output.name
+            files = [(output, target)]
+            if req.export_flac:
+                files.append((output.with_suffix(".flac"), target.with_suffix(".flac")))
+            with publish_files(files):
+                return {"filename": target.name, "output_mp3": str(target), "duration": duration,
+                        "audio_url": f"/api/audio/{self.register_audio(target)}"}
+
+    def _render_audio(self, job, req, staging, action, review_id, variants, section=None):
         engine = catalog.TTS[req.tts]
         script_text = req.script.strip()
         if not script_text:
@@ -1263,12 +1323,15 @@ class PipelineManager:
             if renamed:
                 job.emit("status", {"stage": f"Keeping existing files. Saving as {stem}.mp3",
                                     "log": f"Name in use. Saving the new set as {stem}."})
+        if section:
+            out_dir = builder.ROOT / "sections"
+            out_dir.mkdir(parents=True, exist_ok=True)
         # Stage each file on the same volume as its destination, including custom folders.
         folder = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix=".studio-", dir=out_dir)))
         script_dir = (Path(staging.enter_context(tempfile.TemporaryDirectory(prefix=".studio-", dir=SCRIPTS_DIR)))
                       if persist else folder)
         script_path = script_dir / f"{stem}.txt"
-        output_mp3 = folder / f"{stem}.mp3"
+        output_mp3 = folder / ("section.wav" if section else f"{stem}.mp3")
         script_path.write_text(script_text.rstrip() + "\n", encoding="utf-8")
 
         voice = req.voice or get_default_voice(req.tts)
@@ -1291,14 +1354,26 @@ class PipelineManager:
             cmd.append("--flac")
 
         plan_path = folder / "review.json"
-        if req.review != "off":
+        if req.review != "off" or section:
             plan = {"action": action, "variants": variants, "words": req.review == "full"}
+            if section and section.review_id:
+                import render
+
+                review = self._get_review(section.review_id)
+                rows = review.selected_rows(review.selected)
+                memo = {}
+                for row in rows:
+                    problem = row.problem(render.CACHE_DIR, memo)
+                    if problem:
+                        raise ValueError(f"Line {row.line_no} · {problem}. Choose another take or regenerate it.")
+                plan.update(raw_keys=[r.raw_key for r in rows], expected=[r.clip for r in rows])
             if action == "export":
                 allowed = self._reviews[review_id].allowed
                 plan["expected"] = [takes[variants.get(i, "")] for i, takes in allowed.items()]
             plan_path.write_text(json.dumps(plan), encoding="utf-8")
             cmd.extend(["--review-plan", str(plan_path)])
-        job.stage = {"retake": "Recording new takes…", "preview": "Preparing passage preview…"}.get(
+        job.stage = {"retake": "Recording new takes…", "preview": "Preparing passage preview…",
+                     "section": "Preparing library section…"}.get(
             action, f"Rendering {output_mp3.name} with {engine}…")
         job.progress = 0.02
         job.emit(
@@ -1311,9 +1386,12 @@ class PipelineManager:
         )
 
         to_synthesize: int | None = None
+        worker_action = "render" if action in ("preview", "section") else action
+        if section and section.review_id:
+            worker_action = "export"  # Reviewed speech is strictly cache-only.
         for line in self._speech_lines(req.tts, voice, req.exaggeration, req.cfg_weight,
                                        script_path, output_mp3, cmd, job, req.profile,
-                                       "render" if action == "preview" else action):
+                                       worker_action):
             m_tot = RENDER_TOTAL_RE.search(line)
             if m_tot:
                 to_synthesize = int(m_tot.group(2))
@@ -1362,11 +1440,9 @@ class PipelineManager:
                                               "filename": output_mp3.name, "output_dir": str(out_dir or folder)})
             saved, review = self._review_result(review_id, snapshot, action, variants, plan_path)
 
-        # Once publishing starts a late Cancel must not report a completed set as cancelled.
-        with job.lock:
-            if job.cancel_event.is_set():
-                raise InterruptedError("Render cancelled by user.")
-            job.publishing = True
+        self._begin_publish(job)
+        if section:
+            return {"section": builder.save_section(section, req, script_text, output_mp3)}
         if action == "preview":
             token = uuid.uuid4().hex
             self._preview = (token, output_mp3.read_bytes())
@@ -1880,6 +1956,41 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         preview = mgr._preview
         if not preview or preview[0] != token:
             raise HTTPException(404, "Preview expired. Preview the selection again.")
+        return Response(preview[1], media_type="audio/mpeg")
+
+    @application.get("/api/builder")
+    def api_builder():
+        return builder.library()
+
+    @application.post("/api/builder/sections")
+    def api_add_section(req: builder.NewSection):
+        return {"job_id": mgr.start_section(req).id}
+
+    @application.get("/api/builder/sections/{section_id}")
+    def api_listen_section(section_id: builder.Id):
+        path = builder.recording(section_id)
+        if not path.is_file() or path.is_symlink():
+            raise HTTPException(404, "Recording unavailable.")
+        return FileResponse(path, media_type="audio/wav")
+
+    @application.post("/api/builder/projects")
+    def api_save_project(req: builder.SaveProject):
+        try:
+            return builder.save_project(req)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(500, "Could not save this project. Check free disk space.") from exc
+
+    @application.post("/api/builder/mix")
+    def api_mix_session(req: builder.MixRequest):
+        return {"job_id": mgr.start_session(req).id}
+
+    @application.get("/api/builder/preview/{token}")
+    def api_transition_preview(token: str):
+        preview = mgr._transition_preview
+        if not preview or preview[0] != token:
+            raise HTTPException(404, "Preview expired. Preview the transitions again.")
         return Response(preview[1], media_type="audio/mpeg")
 
     @application.get("/api/reviews")

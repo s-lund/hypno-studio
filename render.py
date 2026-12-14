@@ -829,6 +829,20 @@ def synthesize_missing(
     return calls, warnings
 
 
+def finish_mix(voice_track, sample_rate, ffmpeg_bin, reverb, delay, bed, beat_hz, bed_db):
+    """Apply effects and generate one continuous bed for a complete voice track."""
+    if reverb:
+        print("Applying light vocal reverb...")
+        voice_track = apply_reverb_ffmpeg(voice_track, sample_rate, ffmpeg_bin)
+    if delay:
+        print(f"Applying vocal echo ({delay.delay_ms} ms, {delay.db:g} dB, {delay.repeats} repeats)...")
+        voice_track = delay.apply(voice_track, sample_rate)
+    if bed != "none":
+        print(f"Mixing {bed} background bed (beat={beat_hz} Hz, level={bed_db} dB)...")
+        return mix_with_bed(voice_track, sample_rate, bed_type=bed, beat_hz=beat_hz, bed_db=bed_db)
+    return voice_track
+
+
 def render_script(
     script_path: Path,
     output_mp3: Path,
@@ -884,6 +898,7 @@ def render_script(
         raise ValueError(f"No spoken lines found in {script_path}")
 
     retake = review and review["action"] == "retake"
+    section = review and review["action"] == "section"
     positions = list(range(1, len(say_events) + 1))
     variants = None
     if review:
@@ -894,9 +909,16 @@ def render_script(
             # Parsing the full script first preserves inherited voice, style and speed.
             events = say_events = [say_events[i - 1] for i in positions]
         variants = [review["variants"].get(str(i), "") for i in positions]
-    keys, missing_indices, reference = synthesis_plan(
-        say_events, tts, model_id, default_voice, exaggeration, cfg_weight, variants,
-    )
+    if section and "raw_keys" in review:
+        # A saved review pins the actual recordings, even if a reference voice was removed.
+        keys = review["raw_keys"]
+        if not cache_only or len(keys) != len(say_events) or not all(re.fullmatch("[a-f0-9]{64}", k) for k in keys):
+            raise ValueError("Invalid reviewed section.")
+        missing_indices, reference = [], None
+    else:
+        keys, missing_indices, reference = synthesis_plan(
+            say_events, tts, model_id, default_voice, exaggeration, cfg_weight, variants,
+        )
     print(
         f"Script: {script_path.name} | {len(say_events)} spoken line(s) | "
         f"{len(say_events) - len(missing_indices)} cached, {len(missing_indices)} to synthesize | "
@@ -954,7 +976,7 @@ def render_script(
     # Small clean lead-in (0.2s)
     lead_in_added = False
 
-    cursor = 0.2  # Lead-in precedes even an initial explicit pause.
+    cursor = 0.0 if section else 0.2  # Library recordings get their lead-in during assembly.
     for ev in events:
         if isinstance(ev, (StyleEvent, SpeedEvent, VoiceEvent)):
             continue
@@ -988,7 +1010,7 @@ def render_script(
                     f"Sample rate mismatch across cached chunks: {sr} vs {sample_rate}"
                 )
 
-            if not lead_in_added:
+            if not lead_in_added and not section:
                 timeline.insert(0, np.zeros(int(round(sample_rate * 0.2)), dtype=np.float32))
                 lead_in_added = True
 
@@ -1030,6 +1052,14 @@ def render_script(
                 )
 
     assert sample_rate is not None
+    if section:
+        from audio_review import clip_signature
+
+        if "expected" in review and [clip_signature(a, sr) for a, sr in chunk_wavs_for_check] != review["expected"]:
+            raise RuntimeError("The cached audio changed since review. Check the selected takes.")
+        # Only the assembled session gets lead-in, tail, effects and mastering.
+        sf.write(output_mp3, np.concatenate(timeline), sample_rate, subtype="FLOAT", format="WAV")
+        return {"chunks": chunk_records}
     if review:
         from audio_review import Reviewer
 
@@ -1048,21 +1078,7 @@ def render_script(
     timeline.append(np.zeros(int(round(sample_rate * 0.5)), dtype=np.float32))
     voice_track = np.concatenate(timeline).astype(np.float32)
 
-    if reverb:
-        print("Applying light vocal reverb...")
-        voice_track = apply_reverb_ffmpeg(voice_track, sample_rate, ffmpeg_bin)
-
-    if delay:
-        print(f"Applying vocal echo ({echo_delay_ms} ms, {echo_db:g} dB, {echo_repeats} repeats)...")
-        voice_track = delay.apply(voice_track, sample_rate)
-
-    if bed != "none":
-        print(f"Mixing {bed} background bed (beat={beat_hz} Hz, level={bed_db} dB)...")
-        final_audio = mix_with_bed(
-            voice_track, sample_rate, bed_type=bed, beat_hz=beat_hz, bed_db=bed_db
-        )
-    else:
-        final_audio = voice_track
+    final_audio = finish_mix(voice_track, sample_rate, ffmpeg_bin, reverb, delay, bed, beat_hz, bed_db)
 
     flac_path = output_mp3.with_suffix(".flac") if export_flac else None
     print(f"Normalizing to -16 LUFS and exporting {output_mp3} ...")

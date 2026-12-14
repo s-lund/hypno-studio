@@ -18,6 +18,7 @@ output/
 # All Studio content, including local overrides of built-in prompt names
 saved_prompts/
 saved_reviews/
+saved_sessions/
 briefs/
 scripts/
 prompts/

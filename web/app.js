@@ -345,6 +345,7 @@
     const engine = selectedEngine();
     const waiting = state.busy || state.loadingSample || state.savingDefault || state.savingTake || state.openingReview;
     speechReview.lock(waiting);
+    builder.lock(waiting);
     qualityMode.disabled = waiting;
     els.generateBtn.disabled = waiting || !llm?.ready;
     developOptions.disabled = els.develop.disabled = els.revise.disabled = els.reviseMix.disabled = els.generateBtn.disabled;
@@ -1468,23 +1469,24 @@
     });
   });
 
-  els.browseFolderBtn.addEventListener("click", async () => {
+  async function browseFolder(button, field) {
     try {
-      els.browseFolderBtn.disabled = true;
+      button.disabled = true;
       const res = await apiFetch("/api/pick-folder", {
         method: "POST",
-        body: JSON.stringify({ initial_dir: els.outputDir.value.trim() || null }),
+        body: JSON.stringify({ initial_dir: field.value.trim() || null }),
       });
       if (!res.cancelled && res.path) {
-        els.outputDir.value = res.path;
-        suggestExportName();
+        field.value = res.path;
+        field.dispatchEvent(new Event("input", {bubbles: true}));
       }
     } catch (err) {
       showToast(`Folder picker error: ${err.message}`, "error");
     } finally {
-      els.browseFolderBtn.disabled = false;
+      button.disabled = false;
     }
-  });
+  }
+  els.browseFolderBtn.addEventListener("click", () => browseFolder(els.browseFolderBtn, els.outputDir));
 
   const echoFields = {
     delay_ms: document.getElementById("echo-delay-ms"),
@@ -1764,6 +1766,40 @@
   });
 
   // --- Initial Boot ---
+  const builder = createSessionBuilder({
+    apiFetch, showToast, browseFolder,
+    editor() {
+      return {
+        script: els.scriptInput.value, ...mixSettings(), ...outputSettings(),
+        kind: selectedParts().length === 1 ? selectedParts()[0] : "main",
+      };
+    },
+    reviewId: () => speechReview.id,
+    stopPlayback() {
+      speechReview.stop();
+      stopSamplePlayback();
+      els.passagePlayer.pause();
+      els.audioPlayer.pause();
+    },
+    async run(path, data, stage, done) {
+      clearLog();
+      setBusy(true);
+      showActivity(stage, 0.02);
+      try {
+        const job = await apiFetch("/api/builder/" + path, {method: "POST", body: JSON.stringify(data)});
+        subscribeJob(job.job_id, {
+          onDone(result) {
+            showActivity(result.section ? "Section saved" : result.filename || "Transitions ready", 1, "done");
+            done(result);
+          },
+        });
+      } catch (err) {
+        setBusy(false);
+        showActivity(err.message, 0, "error");
+        showToast(err.message, "error");
+      }
+    },
+  });
   const retryStartup = document.getElementById("retry-startup");
   async function init() {
     retryStartup.disabled = true;

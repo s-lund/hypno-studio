@@ -63,6 +63,10 @@ def word_issues(expected, heard):
     return issues
 
 
+def clip_signature(audio, sr):
+    return hashlib.sha256(str(sr).encode() + audio.astype("<f4", copy=False).tobytes()).hexdigest()
+
+
 class Reviewer:
     """Load Whisper only on the first uncached clip. No network required."""
 
@@ -95,7 +99,7 @@ class Reviewer:
 
     def inspect(self, record, audio, sr):
         issues = signal_issues(audio, sr, record["text"], record["speed"])
-        signature = hashlib.sha256(str(sr).encode() + audio.astype("<f4", copy=False).tobytes()).hexdigest()
+        signature = clip_signature(audio, sr)
         wav = self.directory / f"{signature}.wav"
         if not wav.is_file():
             tmp = self.directory / f"{uuid.uuid4().hex}.wav"

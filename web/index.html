@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body>
   <header class="topbar">
@@ -16,6 +16,10 @@
       <h1>Hypno Studio</h1>
       <span class="local">Local</span>
     </div>
+    <nav class="segmented" aria-label="Workspace">
+      <button id="studio-tab" aria-pressed="true">Script studio</button>
+      <button id="builder-tab" aria-pressed="false">Session Builder</button>
+    </nav>
     <div class="performance">
       <label for="profile">Performance</label>
       <select class="compact" id="profile" aria-describedby="profile-help">
@@ -51,6 +55,7 @@
     <pre id="activity-log" class="hidden"></pre>
   </section>
 
+  <div id="studio-view">
   <main class="workspace">
     <section class="panel write">
       <div class="panel-head">
@@ -166,6 +171,7 @@
           <button data-tag="[speed 0.9]" title="Insert a tempo change">+ Speed</button>
           <button data-tag="[style: Speak softly.]" data-qwen-only id="style-tag" title="Insert a delivery instruction">+ Style</button>
           <button data-tag="[voice serena]" data-qwen-only id="voice-tag" title="Insert the selected Qwen voice">+ Voice</button>
+          <button id="section-from-script">Save section</button>
           <button id="undo-generation" class="hidden" title="Restore your previous script">Restore</button>
         </div>
         <textarea id="script-input" aria-label="Script editor" spellcheck="true" rows="17" placeholder="Your script will appear here as it’s written.&#10;&#10;You can also paste a script or open a saved one. Use one spoken phrase per line."></textarea>
@@ -341,12 +347,106 @@
         <label class="check"><input type="checkbox" id="review-filter" />Flagged only</label>
         <button class="btn" id="retry-flagged">Regenerate flagged</button>
         <span class="grow hint" id="review-selection"></span>
+        <button class="btn" id="section-from-review">Save section</button>
         <button class="btn primary" id="export-review" disabled>Export revised copy</button>
       </div>
       <div id="review-lines"></div>
     </fieldset>
     <p class="hint">Listen to the isolated voice or use the timestamp to hear it in the current mix. Word checks can mishear speech. Choose a take before exporting. Your original file stays intact.</p>
   </section>
+  </div>
+  <main id="builder-view" class="hidden">
+    <form id="arrangement">
+      <fieldset id="builder-controls" class="panel">
+        <div class="panel-head">
+          <h2>Session Builder</h2>
+          <span class="badge hidden" id="project-dirty">Unsaved edits</span>
+          <output id="session-duration" aria-label="Session duration">00:00</output>
+        </div>
+        <div class="row builder-tools">
+          <select id="projects" class="grow" aria-label="Open project"></select>
+          <button type="button" class="btn" id="project-new">New</button>
+          <button type="button" class="btn" id="project-copy" hidden>Save a copy</button>
+          <button class="btn" id="project-save">Save project</button>
+        </div>
+        <label>Project name and export file name
+          <input id="project-name" type="text" name="name" required maxlength="120" placeholder="Name your session" />
+        </label>
+        <div class="row"><strong>Arrangement</strong><small id="arrangement-count"></small></div>
+        <div id="timeline" aria-hidden="true"></div>
+        <div id="session-rows"></div>
+        <button type="button" id="section-add" class="btn">+ Add section</button>
+        <div class="row builder-tools">
+          <strong>Session mix</strong>
+          <label class="check"><input type="checkbox" name="reverb" />Light vocal reverb</label>
+          <label class="check"><input type="checkbox" name="export_flac" />Also save FLAC</label>
+        </div>
+        <div class="pair">
+          <label>Continuous background
+            <select name="bed">
+              <option value="none">Voice only</option><option value="pink">Pink noise</option>
+              <option value="binaural">Binaural beat · headphones</option>
+            </select>
+          </label>
+          <label>Vocal echo
+            <select name="echo"><option value="off">Off</option><option value="short">Short echo</option><option value="long">Long repeats</option></select>
+          </label>
+        </div>
+        <div class="pair hidden" id="session-bed">
+          <label>Volume (dB)<input name="bed_db" type="number" min="-45" max="-6" value="-24" required /></label>
+          <label>Beat (Hz)<input name="beat_hz" type="number" min="1" max="40" step="0.5" value="6" required /></label>
+        </div>
+        <div class="field">
+          <label for="session-folder">Save to</label>
+          <div class="row">
+            <input id="session-folder" name="output_dir" type="text" placeholder="Default output folder" />
+            <button type="button" class="btn" id="session-browse">Browse</button>
+          </div>
+        </div>
+        <div class="row builder-tools">
+          <button type="button" class="btn" id="session-preview">Preview transitions</button>
+          <button type="button" class="btn primary" id="session-export">Export MP3</button>
+        </div>
+        <p class="hint">Preview plays up to five seconds on either side of each join. Repeated joins play once.</p>
+        <div id="session-result" class="field hidden">
+          <div class="row"><strong id="session-result-name"></strong><a class="btn" id="session-download" download>Download MP3</a></div>
+          <p class="hint" id="session-path"></p>
+          <audio id="session-player" controls preload="metadata"></audio>
+        </div>
+      </fieldset>
+    </form>
+    <aside class="panel" id="section-library">
+      <div class="panel-head"><h2>Section library</h2><span class="local">Local</span></div>
+      <button class="btn" id="section-create">Save from script or review…</button>
+      <p class="hint">Keep the voice and pacing from your script or selected takes. Add the background and effects once for the whole session.</p>
+      <div class="row">
+        <input type="search" id="section-search" placeholder="Find a section" aria-label="Find a section" />
+        <select id="section-filter" class="compact" aria-label="Filter by section type">
+          <option value="">All types</option>
+          <option value="induction">Induction</option><option value="main">Main</option><option value="awakener">Awakener</option>
+        </select>
+      </div>
+      <div id="library-list"></div>
+      <div class="field hidden" id="section-audition">
+        <small id="section-playing"></small>
+        <audio id="section-player" controls preload="none"></audio>
+      </div>
+    </aside>
+  </main>
+  <dialog id="section-dialog" aria-labelledby="section-title">
+    <form id="section-form" class="stack">
+      <h2 id="section-title">Save section</h2>
+      <label>Source<select id="section-source"></select></label>
+      <p class="hint" id="section-help"></p>
+      <label>Section name<input type="text" id="section-name" required maxlength="120" autofocus /></label>
+      <label>Type<select id="section-kind">
+        <option value="induction">Induction</option><option value="main">Main</option><option value="awakener">Awakener</option>
+      </select></label>
+      <label class="check"><input type="checkbox" id="section-append" checked />Add to current arrangement</label>
+      <p class="hint err" role="alert" id="section-error"></p>
+      <div class="row"><button type="button" class="btn" id="section-cancel">Cancel</button><button class="btn primary" id="section-submit">Save section</button></div>
+    </form>
+  </dialog>
   <footer>All processing stays on this computer. Studio reuses the speech model until it’s idle or you generate new text.</footer>
   <dialog id="writing-dialog" aria-labelledby="writing-title">
     <div class="row">
@@ -431,9 +531,10 @@
     <p class="hint err" role="alert" id="preferences-error"></p>
   </dialog>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/review.js?v=8"></script>
+  <script src="/static/review.js?v=9"></script>
+  <script src="/static/builder.js?v=1"></script>
   <script src="/static/preferences.js?v=1"></script>
   <script src="/static/writing.js?v=2"></script>
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

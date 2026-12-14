@@ -211,6 +211,8 @@ function createSpeechReview({ mix, sample, passage, submit, saveChoice, notify }
 
   return {
     load,
+    get id() { return id; },
+    stop,
     lock(busy) {
       byId("review-actions").disabled = busy;
       if (busy) stop();

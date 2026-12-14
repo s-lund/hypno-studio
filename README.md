@@ -68,6 +68,17 @@ Global rules apply to local Studio prompt development, script generation (includ
 
 Studio sends active rules to the local model separately from your notes and omits the rule list from saved prompts, script metadata and reviews. Generated text can still reflect or repeat a rule. Check the content before sharing it.
 
+### Session Builder
+
+1. In **Script studio**, generate or load one section. Click **Save section** in the script toolbar to render the full editor text with its voice, speed and pacing. Studio uses the speech cache for unchanged lines. To keep specific takes instead, open **Review speech**, choose the takes and click **Save section** there. You can use those selections before exporting a revised mix.
+2. Name the recording, choose **Induction**, **Main** or **Awakener**, and decide whether to add it to the current arrangement. Each save creates a new recording with no background, effects or mastering. The library keeps it even if the speech cache is cleared or the review changes.
+3. Open **Session Builder** in the header. Search the library by name or voice, audition a recording and click **+ Add**. Drag the dotted handle or use the arrows to reorder. Use the row’s dropdown to replace the recording. Removing a row leaves the library intact.
+4. Set **Plays** to the number of times to play the recording. Set **Between repeats** and **Pause after** in seconds. These pauses add to any silence written into the script. The last row has no outgoing pause. The total includes the session lead-in, tail and effects.
+5. Choose a continuous background and optional effects. **Preview transitions** plays up to five seconds on either side of each join, with a second separating examples. A repeated section contributes one repeat example. Previewing and exporting use the library recordings without loading a speech model.
+6. **Save project** stores the arrangement, mix and output folder. **Save a copy** keeps an alternative version. **Export MP3** uses the project name and optionally saves a FLAC alongside it. Existing files get a numbered successor. Saving and exporting are separate actions.
+
+Back up the entire `saved_sessions/` folder. Projects reference the recordings and script snapshots in `saved_sessions/sections/`. Each minute of dry speech takes about 5.8 MB at 24 kHz. Reusing the same recording across projects adds no extra audio files. Studio mixes in memory and limits a single arrangement to 200 rows and two hours of speech and pauses.
+
 ### Preview a passage
 
 Highlight part of the script and click **Preview selection**. Studio plays the complete lines you touched. With no selection, it plays the line at the cursor. Include at least one spoken line. Tags above the selection still set delivery, and the preview includes pauses within the selection, timing, background and vocal effects. Studio applies **Check and fix before rendering** to the preview when enabled, leaving editor text unchanged.
@@ -223,7 +234,7 @@ To change the memory allowance without repeating the benchmark, use the saved re
 
 Studio and the CLI load local system prompts from `prompts/` before using the neutral templates in `defaults/`. **Save to file** writes only to `prompts/`. Move a local override outside the project to restore its default. Studio also lists the sample briefs and script in `examples/`. Local files with matching names take priority.
 
-Keep personal briefs in `briefs/`, scripts in `scripts/`, saved prompts in `saved_prompts/`, reviews in `saved_reviews/`, reference recordings in `voices/` and renders in `output/`. Git ignores those directories, the cache, settings, and common text, JSON and audio exports. Keep custom CLI output inside these folders or outside the checkout. The shipped defaults, examples, documentation, tests and source code are tracked. Never paste personal material into them or commit messages.
+Keep personal briefs in `briefs/`, scripts in `scripts/`, saved prompts in `saved_prompts/`, reviews in `saved_reviews/`, builder recordings and projects in `saved_sessions/`, reference recordings in `voices/` and renders in `output/`. Git ignores those directories, the cache, settings, and common text, JSON and audio exports. Keep custom CLI output inside these folders or outside the checkout. The shipped defaults, examples, documentation, tests and source code are tracked. Never paste personal material into them or commit messages.
 
 After cloning, enable the extra checks with `git config --local core.hooksPath .githooks` once the Python environment is ready. This replaces any existing hooks path for this checkout. Run `git hook run pre-commit` to check the index. The hooks reject ignored paths in the index and in outgoing commits, even if a later commit removes them. New branches and tags are checked back to the root, so a branch with older private files in its history can be blocked.
 
