@@ -919,6 +919,12 @@ def render_script(
         keys, missing_indices, reference = synthesis_plan(
             say_events, tts, model_id, default_voice, exaggeration, cfg_weight, variants,
         )
+    keep = review.get("keep", {}) if review else {}
+    missing_keys = {keys[idx] for idx in missing_indices}
+    for position, expected in keep.items():
+        key = keys[int(position) - 1]
+        if key != expected["key"] or key in missing_keys:
+            raise RuntimeError("A selected recording changed or disappeared. Check the saved review.")
     print(
         f"Script: {script_path.name} | {len(say_events)} spoken line(s) | "
         f"{len(say_events) - len(missing_indices)} cached, {len(missing_indices)} to synthesize | "
@@ -936,7 +942,6 @@ def render_script(
     speeds = {}
     for key, line in zip(keys, say_events):
         speeds.setdefault(key, set()).add(line.speed)
-    missing_keys = {keys[idx] for idx in missing_indices}
     clips = {}
     workers = {"background": 1, "balanced": 4, "speed": 6}[profile]
     with ThreadPoolExecutor(max_workers=min(workers, os.cpu_count() or 1)) as pool:
@@ -1060,15 +1065,34 @@ def render_script(
         # Only the assembled session gets lead-in, tail, effects and mastering.
         sf.write(output_mp3, np.concatenate(timeline), sample_rate, subtype="FLOAT", format="WAV")
         return {"chunks": chunk_records}
+    retimed = {}
     if review:
-        from audio_review import Reviewer
+        from audio_review import Reviewer, clip_signature
 
         reviewer = Reviewer(CACHE_DIR / "reviews", HF_CACHE_DIR / "faster_whisper", review["words"],
                             prefer_cuda=bool(tts_calls) and profile != "background")
         for i, (record, (audio, sr)) in enumerate(zip(chunk_records, chunk_wavs_for_check, strict=True), 1):
             print(f"Reviewing speech {i}/{len(chunk_records)}")
             record["raw_key"] = keys[i - 1]
+            expected = keep.get(str(i), {}).get("clip")
+            if expected:
+                if clip_signature(audio, sr) != expected:
+                    raise RuntimeError("The cached audio changed since review. Check the selected takes.")
+                # The saved review already has checks and a preview for this exact clip.
+                continue
             reviewer.inspect(record, audio, sr)
+            if str(i) in review.get("retime", {}):
+                # A tempo edit also needs new previews for the unselected recordings.
+                retimed[i] = {}
+                for take, key in review["retime"][str(i)].items():
+                    if not re.fullmatch("[a-f0-9]{64}", key):
+                        raise ValueError("Invalid take key.")
+                    (wav, rate, duration, method), _ = cached_clip(
+                        key, record["speed"], ffmpeg_bin, use_ffmpeg_rb, rubberband_cli)
+                    other = dict(record, raw_key=key, raw_duration_s=round(duration, 3),
+                                 final_duration_s=round(len(wav) / rate, 3), stretch_method=method)
+                    reviewer.inspect(other, wav, rate)
+                    retimed[i][take] = other
         if review["action"] == "export" and [row["clip"] for row in chunk_records] != review["expected"]:
             raise RuntimeError("The cached audio changed since review. Render the original script again.")
         if retake:
@@ -1121,6 +1145,8 @@ def render_script(
         "warning": reviewer.warning if review else None,
         "chunks": chunk_records,
     }
+    if retimed:
+        summary["retimed"] = retimed
 
     print(
         f"Render complete: {output_mp3} | duration={total_duration_s:.2f}s | "

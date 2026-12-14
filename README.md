@@ -110,6 +110,14 @@ Reviews live in `saved_reviews/` and reference the speech cache. Studio checks t
 
 Word checks use the local Whisper `base.en` model. If it is unavailable Studio continues with audio checks and displays a warning. To download it once, run `python render.py examples/voice_check.txt --check` with the main environment active and the GPU available. Keep `cache/reviews/` (line previews and transcripts) and the raw WAVs in `cache/` (originals and retakes) for reviews you want to resume.
 
+### Update a session after editing
+
+1. Keep the current review open or choose **Open review**. Use **Edit script** in the review to load its text, or continue with a draft already in the editor. **Restore** brings back the previous draft.
+2. Edit the script by hand or use **Revise script**. Under **Voice & export**, Studio compares spoken lines after any enabled auto-fixes. It shows unchanged, modified, added and removed lines, plus the number of new recordings needed after checking the speech cache.
+3. Choose **Update session** to mix the saved selections into a new version. Studio keeps the review’s voice, mix, checks, export folder and file formats. It opens the new review and leaves the previous review and files available. **Create MP3 with default takes** starts a fresh render using the controls in the editor.
+
+Unchanged lines keep their alternatives and selected takes, including selections you haven't exported yet. Pauses and speed changes reuse the recordings. A change to a Qwen voice or style affects each line that inherits it. Studio uses surrounding lines to match repeated phrases, so check the selections if you add or remove identical repetitions.
+
 ### Add or repair models
 
 On a working installation, run `.\setup_models.ps1` once for all three alternatives. To install just one, use the corresponding command below. Close and reopen Studio or refresh the page when setup finishes.

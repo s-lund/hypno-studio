@@ -171,7 +171,7 @@ function createSpeechReview({ mix, sample, passage, submit, saveChoice, notify }
     if (result.filename) {
       hasMix = Boolean(result.audio_url);
       byId("back-to-mix").hidden = !hasMix;
-      byId("review-source").textContent = result.filename + " · Retakes use this render’s script and settings. Editor changes apply to a new render.";
+      byId("review-source").textContent = result.filename + " · Retakes use this version. Edit the script and choose Update session to keep your selections.";
       const s = review.settings;
       byId("review-settings").textContent = [
         s.tts, s.voice, s.tts === "chatterbox" && `Expression ${s.exaggeration}, guidance ${s.cfg_weight}`,

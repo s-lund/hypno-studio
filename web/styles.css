@@ -334,6 +334,12 @@ audio { width: 100%; height: 40px; }
 .passage .row, #resume-row { flex-wrap: wrap; }
 .passage .hint { flex-basis: 135px; }
 #saved-review { flex-basis: 145px; text-overflow: ellipsis; }
+#session-update { background: var(--field); border: 1px solid #33564e; border-radius: 10px; padding: 14px; gap: 10px; }
+#session-update strong, #change-counts span:first-child { color: var(--mint); }
+#change-counts { display: grid; gap: 4px; font-size: 13px; font-variant-numeric: tabular-nums; }
+#change-summary { font-size: 13px; overflow-wrap: anywhere; }
+#change-counts:not(:empty) + #change-summary { margin-top: 9px; }
+#session-update:not(.hidden) + #render-btn { min-height: 36px; font-size: 13px; }
 #passage-label { color: var(--mint); }
 #review-warning:not(:empty) { margin-top: 10px; }
 #review-actions { border: 0; padding: 0; margin: 0; }

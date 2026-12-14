@@ -5,7 +5,9 @@ import hashlib
 import os
 import re
 import uuid
+from collections import defaultdict, deque
 from contextlib import contextmanager
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -111,6 +113,55 @@ def file_hash(path: Path, memo: dict) -> str:
     return memo[path]
 
 
+def align_recordings(old: list[str], new: list[str], *,
+                     old_source: tuple[str, list[int]], new_source: tuple[str, list[int]]
+                     ) -> tuple[dict[int, int], dict[str, int]]:
+    """Map new spoken positions to old ones by default synthesis key, one use per occurrence."""
+    # Repeated speech can be distinguished by surrounding pauses, paragraphs and tags.
+    # Keep positional matches when the entire spoken sequence is unchanged.
+    matches = {}
+    if old != new and (len(set(old)) < len(old) or len(set(new)) < len(new)):
+        old_text, old_lines = old_source
+        new_text, new_lines = new_source
+        before = {line: i for i, line in enumerate(old_lines)}
+        after = {line: j for j, line in enumerate(new_lines)}
+        context = SequenceMatcher(None, old_text.splitlines(), new_text.splitlines(), autojunk=False)
+        for a, b, size in context.get_matching_blocks():
+            for k in range(1, size + 1):
+                i, j = before.get(a + k), after.get(b + k)
+                if i is not None and j is not None and old[i] == new[j]:
+                    matches[j] = i
+
+    # Match the spoken sequence independently of formatting, then pair moved lines.
+    diff = SequenceMatcher(None, old, new, autojunk=False)
+    used = set(matches.values())
+    for a, b, size in diff.get_matching_blocks():
+        for k in range(size):
+            if a + k not in used and b + k not in matches:
+                matches[b + k] = a + k
+                used.add(a + k)
+    remaining = defaultdict(deque)
+    for i, key in enumerate(old):
+        if i not in used:
+            remaining[key].append(i)
+    for j, key in enumerate(new):
+        if j not in matches and remaining[key]:
+            matches[j] = remaining[key].popleft()
+
+    # Pair replacements within each edit, never across an unchanged passage.
+    used = set(matches.values())
+    modified = 0
+    for op, a, end_a, b, end_b in diff.get_opcodes():
+        if op == "replace":
+            modified += min(sum(i not in used for i in range(a, end_a)),
+                            sum(j not in matches for j in range(b, end_b)))
+    unchanged = len(matches)
+    return {j + 1: i + 1 for j, i in matches.items()}, {
+        "unchanged": unchanged, "modified": modified,
+        "added": len(new) - unchanged - modified, "removed": len(old) - unchanged - modified,
+    }
+
+
 class ReviewTake(BaseModel):
     # Preserve the renderer's timing, quality checks and transcript with the take.
     model_config = ConfigDict(extra="allow")
@@ -143,6 +194,7 @@ class AudioReview(BaseModel):
     version: Literal[1] = 1
     request: RenderRequest
     filename: str
+    update_base: str | None = None
     takes: dict[int, list[ReviewTake]] = Field(default_factory=dict)
     selected: dict[int, str] = Field(default_factory=dict)
     exported: dict[int, str] = Field(default_factory=dict)

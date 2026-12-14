@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body>
   <header class="topbar">
@@ -311,9 +311,18 @@
           <button class="btn" id="resume-review" disabled>Open review</button>
         </div>
       </div>
+      <div id="session-update" class="field hidden">
+        <strong>Script changes detected</strong>
+        <p id="update-source" class="hint"></p>
+        <div role="status">
+          <div id="change-counts"></div>
+          <p id="change-summary"></p>
+        </div>
+        <button id="update-session" class="btn primary" disabled>Update session</button>
+      </div>
       <button id="render-btn" class="btn primary" disabled>
         <svg viewBox="0 0 24 24"><path d="M3 9v6m4-10v14m5-17v20m5-16v12m4-9v6"/></svg>
-        Create MP3
+        <span id="render-label">Create MP3</span>
       </button>
       <div id="audio-result" class="stack hidden">
         <strong id="audio-filename"></strong>
@@ -333,6 +342,7 @@
       <span class="step">04</span>
       <h2 id="review-title">Review speech</h2>
       <span id="review-count" role="status"></span>
+      <button class="btn" id="edit-review-script">Edit script</button>
       <button class="text-btn" id="back-to-mix">Back to full mix ↑</button>
     </div>
     <p class="hint" id="review-source"></p>
@@ -531,10 +541,10 @@
     <p class="hint err" role="alert" id="preferences-error"></p>
   </dialog>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/review.js?v=9"></script>
+  <script src="/static/review.js?v=10"></script>
   <script src="/static/builder.js?v=1"></script>
   <script src="/static/preferences.js?v=1"></script>
   <script src="/static/writing.js?v=2"></script>
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

@@ -17,6 +17,22 @@ import vocal_echo
 
 
 class QualityChecks(unittest.TestCase):
+    def test_change_counts_keep_moves_and_pair_edits_between_adjacent_matches(self):
+        old = [f"line {i}" for i in range(147)]
+        new = old.copy()
+        del new[100]
+        new[80:80] = ["added", "another"]
+        new[45:48] = ["one", "two", "three"]
+        new.insert(0, new.pop())
+        def source(lines):
+            return "\n".join(lines), list(range(1, len(lines) + 1))
+
+        matches, counts = app.align_recordings(old, new, old_source=source(old), new_source=source(new))
+        self.assertEqual(counts, {"unchanged": 143, "modified": 3, "added": 2, "removed": 1})
+        self.assertEqual(matches[1], 147)
+        self.assertEqual(len(set(matches.values())), 143)
+        self.assertTrue(all(new[i - 1] == old[j - 1] for i, j in matches.items()))
+
     def test_echo_preserves_source_and_fades_at_exact_intervals(self):
         source = np.array([0.5, 0], np.float32)
         actual = vocal_echo.Echo(40, -20, 3).apply(source, 1000)
@@ -221,6 +237,103 @@ class ReviewWorkflow(unittest.TestCase):
         self.assertFalse(list(self.root.glob("Mix.*")))
         self.assertFalse(list(self.root.rglob(".studio-*")))
         self.assertTrue(app.builder.recording(source["id"]).is_file())
+
+    def test_script_update_preserves_selected_occurrence_and_old_version(self):
+        source = self.initial()
+        url = "/api/reviews/" + source["review"]["id"]
+        take = self.run_job(url, action="retake", lines=[2])["review"]["lines"][0]
+        self.assertTrue(self.client.put(url + "/selection", json={"line": 2, "take": take["take"]}).is_success)
+        old = self.client.get(url).json()
+        selected_audio = self.client.get(take["audio_url"]).content
+        self.restart()
+        script = source["script"].replace("[pause 2]", "New line.\n[pause 1]").replace("Blue sky.", "Sunshine.")
+        changed = self.client.post(url + "/changes", json={"script": script}).json()
+        self.assertEqual(changed, dict(unchanged=2, added=1, modified=1, removed=0, generate=2, changed=True))
+        self.assertEqual(len(self.calls), 3)
+        result = self.run_job(url + "/update", script=script)
+        self.assertEqual([line.text for line in self.calls[3:]], ["New line.", "Sunshine."])
+        review = result["review"]
+        self.assertNotEqual(review["id"], source["review"]["id"])
+        self.assertEqual(review["selected"], {3: take["take"]})
+        self.assertEqual(review["exported"], review["selected"])
+        first, added, kept, modified = review["lines"]
+        self.assertFalse(first["alternatives"] or added["alternatives"] or modified["alternatives"])
+        alt, = kept["alternatives"]
+        self.assertEqual((alt["line_no"], alt["chunk_index"], alt["take"]), (7, 3, take["take"]))
+        self.assertAlmostEqual(kept["start_s"], 3.8)
+        self.assertEqual(self.client.get(alt["audio_url"]).content, selected_audio)
+        self.assertAlmostEqual(np.fromfile(result["output_mp3"], np.float32)[4 * 24000], 0.3, places=3)
+        self.assertEqual(Path(result["script_path"]).read_text().strip(), script)
+        self.assertNotEqual(result["output_mp3"], source["output_mp3"])
+        self.restart()
+        self.assertEqual(self.client.get(url).json()["review"]["selected"], old["review"]["selected"])
+        new_url = "/api/reviews/" + review["id"]
+        reopened = self.client.get(new_url).json()["review"]
+        self.assertEqual(reopened["selected"], {"3": take["take"]})
+        self.assertEqual(reopened["settings"]["script"], script)
+        self.run_job(new_url, action="export", takes={})
+        self.assertEqual(len(self.calls), 5)
+        next_version = self.run_job(new_url + "/update", script=script.replace("[pause 1]", "[pause 3]"))
+        self.assertEqual(next_version["filename"], "test-3.mp3")
+        self.assertIn("--cache-only", self.commands[-1])
+        self.assertFalse(next_version["review"]["selected"])
+        self.assertEqual(next_version["review"]["lines"][2]["alternatives"][0]["take"], take["take"])
+
+    def test_update_never_regenerates_a_missing_selection_or_changes_source(self):
+        result = self.initial()
+        rid = result["review"]["id"]
+        url = "/api/reviews/" + rid
+        take = self.run_job(url, action="retake", lines=[2])["review"]["lines"][0]
+        self.client.put(url + "/selection", json={"line": 2, "take": take["take"]}).raise_for_status()
+        row = self.manager._reviews[rid].takes[2][1]
+        (render.CACHE_DIR / (row.raw_key + ".wav")).unlink()
+        version = app.SAVED_REVIEWS_DIR / f"{rid}.json"
+        original = version.read_bytes()
+        response = self.client.post(url + "/update", json={"script": result["script"] + "\nNew line."})
+        job = self.manager.get_job(response.json()["job_id"])
+        deadline = time.monotonic() + 10
+        while job.status == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(job.status, "error")
+        self.assertIn("Missing", job.error)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(version.read_bytes(), original)
+        self.assertFalse((self.root / "test-2.mp3").exists())
+        # A broken take on a deleted occurrence should not block an update.
+        revised = self.run_job(url + "/update", script=result["script"].replace("[pause 2]\nClouds.", ""))
+        self.assertEqual(len(revised["review"]["lines"]), 2)
+
+    def test_script_update_retimes_every_take_without_synthesis(self):
+        source = self.initial()
+        url = "/api/reviews/" + source["review"]["id"]
+        take = self.run_job(url, action="retake", lines=[2])["review"]["lines"][0]
+        self.client.put(url + "/selection", json={"line": 2, "take": take["take"]})
+        script = source["script"].replace("0.9", "0.8").replace("[pause 2]", "[pause 3]").split("\n\n")[0]
+        changed = self.client.post(url + "/changes", json={"script": script}).json()
+        self.assertEqual(changed, dict(unchanged=2, added=0, modified=0, removed=1, generate=0, changed=True))
+        with patch.object(render, "time_stretch", side_effect=lambda a, *args: (a[:12000], "short")):
+            result = self.run_job(url + "/update", script=script)
+            self.assertIn("--cache-only", self.commands[-1])
+            self.assertEqual(len(self.calls), 3)
+            second = result["review"]["lines"][1]
+            self.assertEqual(second["start_s"], 3.7)
+            for row in [second, *second["alternatives"]]:
+                self.assertEqual((row["speed"], row["final_duration_s"]), (0.8, 0.5))
+            self.run_job("/api/reviews/" + result["review"]["id"], action="export", takes={})
+
+    def test_script_update_delivery_lint_and_cache_hits(self):
+        source = self.initial()
+        url = "/api/reviews/" + source["review"]["id"]
+        script = source["script"].replace("Gently.", "Loudly.").replace("Blue sky.", "Clouds.\nCount 2.")
+        data = {"script": script, "auto_lint": True}
+        changed = self.client.post(url + "/changes", json=data).json()
+        self.assertEqual(changed, dict(unchanged=0, added=1, modified=3, removed=0, generate=2, changed=True))
+        result = self.run_job(url + "/update", **data)
+        self.assertIn("Count two.", result["script"])
+        self.assertEqual(len(self.calls), 4)
+        self.assertTrue(result["lint"]["applied"])
+        self.assertEqual(self.client.post(url + "/update", json={"script": source["script"]}).status_code, 400)
+        self.assertEqual(self.client.post(url + "/changes", json={"script": "[pause 2]"}).status_code, 400)
 
     def test_retake_isolated_occurrence_and_cache_only_revision(self):
         result = self.initial()

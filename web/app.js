@@ -144,6 +144,10 @@
     submit: submitReview, saveChoice: saveTakeChoice, notify: showToast,
   });
   const qualityMode = document.getElementById("quality-mode");
+  const updatePanel = document.getElementById("session-update");
+  const updateButton = document.getElementById("update-session");
+  const editReview = document.getElementById("edit-review-script");
+  let changeTimer, changeRequest, readyUpdate;
   function describeReview() {
     document.getElementById("quality-hint").textContent = {
       full: "Check timing and volume, then compare words with local Whisper. Adds processing time.",
@@ -218,6 +222,7 @@
 
   function updateScriptStatsLocal() {
     if (!state.busy) checkScript();
+    checkSessionChanges();
     const text = els.scriptInput.value || "";
     let lines = 0;
     let words = 0;
@@ -288,6 +293,7 @@
     for (const button of document.querySelectorAll("[data-tag]")) button.disabled = isBusy;
     els.cancelJobBtn.classList.toggle("hidden", !isBusy);
     els.activitySpinner.classList.toggle("hidden", !isBusy);
+    if (!isBusy) checkSessionChanges();
   }
 
   function showActivity(stage, progress = null, mode = "running") {
@@ -345,6 +351,8 @@
     const engine = selectedEngine();
     const waiting = state.busy || state.loadingSample || state.savingDefault || state.savingTake || state.openingReview;
     speechReview.lock(waiting);
+    editReview.disabled = waiting;
+    updateButton.disabled = waiting || !readyUpdate;
     builder.lock(waiting);
     qualityMode.disabled = waiting;
     els.generateBtn.disabled = waiting || !llm?.ready;
@@ -1580,6 +1588,8 @@
   function showOutput(result, reopened = false) {
     state.rendered = result.review?.settings || {script: result.script, original_prompt: state.originalPrompt};
     speechReview.load(result);
+    state.reviewFilename = result.filename;
+    checkSessionChanges();
     state.lastOutputPath = result.output_mp3;
     els.audioPath.textContent = result.output_mp3;
     const available = Boolean(result.audio_url);
@@ -1607,6 +1617,73 @@
       showToast(`MP3 saved to ${result.output_mp3}`);
     }
   }
+
+  editReview.addEventListener("click", () => {
+    const saved = state.rendered;
+    if (els.scriptInput.value !== saved.script) {
+      applyScript(saved.script, saved.original_prompt, null, scriptSnapshot(), state.reviewFilename.replace(/\.mp3$/i, ""));
+    }
+    els.scriptInput.focus();
+    els.scriptInput.scrollIntoView({block: "center"});
+  });
+
+  function showUpdatePanel(visible) {
+    updatePanel.classList.toggle("hidden", !visible);
+    els.renderBtn.classList.toggle("primary", !visible);
+    document.getElementById("render-label").textContent = visible ? "Create MP3 with default takes" : "Create MP3";
+  }
+
+  function checkSessionChanges() {
+    clearTimeout(changeTimer);
+    changeRequest?.abort();
+    readyUpdate = null;
+    updateButton.disabled = true;
+    const id = speechReview.id;
+    const script = els.scriptInput.value;
+    if (!id || !script.trim() || script.trim() === state.rendered.script.trim() || state.busy) {
+      showUpdatePanel(false);
+      return;
+    }
+    const body = JSON.stringify({script, auto_lint: els.renderAutoLint.checked});
+    const url = "/api/reviews/" + encodeURIComponent(id);
+    const counts = document.getElementById("change-counts");
+    const summary = document.getElementById("change-summary");
+    document.getElementById("update-source").textContent =
+      `Save a new version of ${state.reviewFilename} with its saved voice, mix settings and export folder.`;
+    showUpdatePanel(true);
+    counts.replaceChildren();
+    summary.textContent = "Comparing spoken lines…";
+    summary.classList.remove("warn");
+    const controller = new AbortController();
+    changeRequest = controller;
+    changeTimer = setTimeout(async () => {
+      try {
+        const changes = await apiFetch(url + "/changes", {method: "POST", body, signal: controller.signal});
+        if (controller.signal.aborted) return;
+        if (!changes.changed) return showUpdatePanel(false);
+        for (const [key, symbol] of [["unchanged", "✓"], ["modified", "✎"], ["added", "+"], ["removed", "−"]]) {
+          const item = document.createElement("span");
+          const n = changes[key];
+          item.textContent = `${symbol} ${n} ${n === 1 ? "line" : "lines"} ${key}` +
+            (key === "unchanged" && n ? " · Keeping selected takes" : "");
+          counts.append(item);
+        }
+        const n = changes.generate;
+        summary.textContent = n ? `${n} ${n === 1 ? "line needs" : "lines need"} speech generation.` : "No new speech needed.";
+        readyUpdate = {url: url + "/update", body};
+        updateControls();
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        summary.classList.add("warn");
+        summary.textContent = err.message;
+      }
+    }, 350);
+  }
+
+  els.renderAutoLint.addEventListener("change", checkSessionChanges);
+  updateButton.addEventListener("click", () => {
+    if (readyUpdate) renderScript(false, readyUpdate);
+  });
 
   async function submitReview(id, edit) {
     const recording = edit.action === "retake";
@@ -1679,7 +1756,7 @@
   els.previewSelection.addEventListener("click", () => renderScript(true));
   els.renderBtn.addEventListener("click", () => renderScript(false));
 
-  async function renderScript(preview) {
+  async function renderScript(preview, update = null) {
     const script = els.scriptInput.value;
     if (!script.trim()) {
       showToast("Script editor is empty. Generate or enter a script first.", "error");
@@ -1695,17 +1772,18 @@
     clearLog();
     els.audioPlayer.pause();
     setBusy(true);
-    showActivity(preview ? "Preparing passage preview…" : "Preparing MP3 render…", 0.02, "running");
+    showActivity(update ? "Updating session…" : preview ? "Preparing passage preview…" : "Preparing MP3 render…", 0.02, "running");
 
     try {
-      const { job_id } = await apiFetch(preview ? "/api/preview" : "/api/render", {
+      const { job_id } = await apiFetch(update?.url || (preview ? "/api/preview" : "/api/render"), {
         method: "POST",
-        body: JSON.stringify({script, ...mixSettings(), ...options}),
+        body: update?.body || JSON.stringify({script, ...mixSettings(), ...options}),
       });
 
       subscribeJob(job_id, {
         onDone(result) {
           if (preview) return playPassage(result);
+          if (update) state.originalPrompt = result.review.settings.original_prompt;
           if (result.script) {
             els.scriptInput.value = result.script;
             updateScriptStatsLocal();

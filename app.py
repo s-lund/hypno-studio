@@ -39,7 +39,7 @@ import vocal_echo
 import writing_preferences as prefs
 from speech_worker import SpeechWorker
 from studio_files import (
-    AudioReview, PromptSource, RenderRequest, ReviewTake, available_stem, file_hash,
+    AudioReview, PromptSource, RenderRequest, ReviewTake, align_recordings, available_stem, file_hash,
     list_reviews, publish_files, read_prompt_source, script_files,
 )
 
@@ -556,6 +556,69 @@ def preview_passage(req: PreviewRequest) -> str:
     if not any(isinstance(ev, render.SayEvent) for ev in render.parse_lines(passage.splitlines(), req.voice)):
         raise HTTPException(400, "Select at least one spoken line to preview.")
     return passage
+
+
+def prepare_script(req: RenderRequest):
+    """Use exactly the same spoken text for change previews and rendering."""
+    script = req.script.strip()
+    if not script:
+        raise ValueError("Script is empty. Generate or enter a script before rendering.")
+    fixes, warnings, errors = [], [], []
+    if req.auto_lint:
+        script, fixes, warnings, errors = lint_mod.lint_script(script)
+        if errors:
+            raise ValueError("Lint found blocking errors: " + "; ".join(errors))
+    return script, {"fixes": fixes, "warnings": warnings, "errors": errors, "applied": req.auto_lint}
+
+
+@dataclass
+class SessionUpdate:
+    script: str
+    lint: dict[str, Any]
+    summary: dict[str, int]
+    kept: dict[int, list[ReviewTake]]
+    variants: dict[int, str]
+    retimed: set[int]
+
+    def worker_plan(self):
+        import render
+
+        memo, expected, retime = {}, {}, {}
+        for i, rows in self.kept.items():
+            chosen = next(row for row in rows if row.take == self.variants.get(i, ""))
+            required = rows if i in self.retimed else [chosen]
+            for row in required:
+                problem = row.problem(render.CACHE_DIR, memo)
+                if problem:
+                    raise ValueError(f"Line {row.line_no} · {problem}. Check the takes in the saved review.")
+            expected[i] = {"key": chosen.raw_key, "clip": None if i in self.retimed else chosen.clip}
+            if i in self.retimed:
+                retime[i] = {row.take: row.raw_key for row in rows if row is not chosen}
+        return {"keep": expected, "retime": retime}
+
+
+def plan_update(review: AudioReview, req: RenderRequest) -> SessionUpdate:
+    import render
+
+    script, lint = prepare_script(req)
+    lines = [e for e in render.parse_lines(script.splitlines(), req.voice) if isinstance(e, render.SayEvent)]
+    if not lines:
+        raise ValueError("The script has no spoken lines.")
+    keys, missing, _ = render.synthesis_plan(lines, req.tts, render.DEFAULT_MODEL_ID, req.voice,
+                                             req.exaggeration, req.cfg_weight)
+    originals = [rows[0] for rows in review.takes.values()]
+    matches, summary = align_recordings(
+        [row.raw_key for row in originals], keys,
+        old_source=(review.request.script, [row.line_no for row in originals]),
+        new_source=(script, [line.line_no for line in lines]),
+    )
+    kept = {i: review.takes[old] for i, old in matches.items()}
+    variants = {i: review.selected[old] for i, old in matches.items() if review.selected.get(old)}
+    retimed = {i for i, rows in kept.items() if lines[i - 1].speed != rows[0].speed}
+    # A new occurrence can also hit the shared cache. Only distinct misses need speech.
+    new_keys = {key for i, key in enumerate(keys, 1) if i not in kept}
+    summary["generate"] = sum(keys[i] in new_keys for i in missing)
+    return SessionUpdate(script, lint, summary, kept, variants, retimed)
 
 
 class PipelineManager:
@@ -1140,9 +1203,7 @@ class PipelineManager:
         data.update(problem=problem, audio_url=None if problem else f"/api/audio/{self.register_audio(path)}")
         return data
 
-    def reopen_review(self, review_id):
-        review = self._get_review(review_id)
-        req = review.request
+    def _public_review(self, review_id, review):
         memo = {}
         lines = []
         for takes, mixed in zip(review.takes.values(), review.selected_rows(review.exported), strict=True):
@@ -1150,16 +1211,43 @@ class PipelineManager:
             original["start_s"] = mixed.start_s
             original["alternatives"] = [self._public_take(row, memo) for row in takes[1:]]
             lines.append(original)
+        return {"id": review_id, "lines": lines, "selected": review.selected,
+                "exported": review.exported, "warning": review.warning,
+                "settings": review.request.model_dump()}
+
+    def reopen_review(self, review_id):
+        review = self._get_review(review_id)
+        req = review.request
         path = Path(req.output_dir) / review.filename
         available = path.is_file()
         return {
             "filename": path.name, "output_mp3": str(path),
             "file_size_bytes": path.stat().st_size if available else None,
             "audio_url": f"/api/audio/{self.register_audio(path)}" if available else None,
-            "review": {"id": review_id, "lines": lines, "selected": review.selected,
-                       "exported": review.exported, "warning": review.warning,
-                       "settings": req.model_dump()},
+            "review": self._public_review(review_id, review),
         }
+
+    def update_session(self, review_id: str, edit: ScriptUpdate, *, preview: bool):
+        review = self._get_review(review_id)
+        req = review.request.model_copy(update={"script": edit.script, "auto_lint": edit.auto_lint})
+        req.filename = review.update_base or req.filename
+        try:
+            update = plan_update(review, req)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        changed = update.script.strip() != review.request.script.strip()
+        if preview:
+            return {**update.summary, "changed": changed}
+        if not changed:
+            raise HTTPException(400, "The script already matches this session.")
+        with self._lock:
+            if self._get_review(review_id) is not review:
+                raise HTTPException(409, "Take choices changed. Try updating again.")
+            job = self._acquire_job("render")
+            # Publish under the new job ID so the old version can still be reopened.
+            threading.Thread(target=self._run_render, args=(job, req, "update"),
+                             kwargs={"update": update}, daemon=True).start()
+            return {"job_id": job.id, "kind": job.kind}
 
     def start_review_job(self, review_id: str, edit: ReviewEdit) -> JobState:
         import render
@@ -1189,33 +1277,53 @@ class PipelineManager:
                              daemon=True).start()
             return job
 
-    def _review_result(self, review_id, req, action, variants, plan_path):
+    def _review_result(self, review_id, req, action, variants, plan_path, update=None):
         import render
 
         report = json.loads(plan_path.with_suffix(".result.json").read_text(encoding="utf-8"))
-        if action == "render":
+        if action in ("render", "update"):
             review = AudioReview(request=req, filename=req.filename)
         else:
             review = self._get_review(review_id).model_copy(deep=True)
-        if action == "export":
+        if action in ("export", "update"):
             review.selected = review.exported = variants
             review.filename = req.filename
         review.warning = report.get("warning") or review.warning
         lines = []
         memo = {}
+
+        def new_take(record, take):
+            raw = render.CACHE_DIR / (record["raw_key"] + ".wav")
+            clip = render.CACHE_DIR / "reviews" / (record["clip"] + ".wav")
+            return ReviewTake(**record, take=take, raw_hash=file_hash(raw, memo),
+                              preview_hash=file_hash(clip, memo))
+
         for record in report["chunks"]:
             index = record["chunk_index"]
             take = variants.get(index, "")
+            if update and index in update.kept:
+                # All takes move together. Only the chosen one determined the new timeline.
+                positions = {key: record[key] for key in ("chunk_index", "line_no", "start_s", "style")}
+                rows = update.kept[index]
+                if index in update.retimed:
+                    refreshed = report["retimed"][str(index)]
+                    refreshed[take] = record
+                    review.takes[index] = [new_take(refreshed[row.take], row.take) for row in rows]
+                else:
+                    review.takes[index] = [row.model_copy(update=positions) for row in rows]
+                continue
             if action == "export":
                 row = next(r for r in review.takes[index] if r.take == take)
                 row.start_s = record["start_s"]
             else:
-                raw = render.CACHE_DIR / (record["raw_key"] + ".wav")
-                clip = render.CACHE_DIR / "reviews" / (record["clip"] + ".wav")
-                row = ReviewTake(**record, take=take, raw_hash=file_hash(raw, memo),
-                                 preview_hash=file_hash(clip, memo))
+                row = new_take(record, take)
                 review.takes.setdefault(index, []).append(row)
-            lines.append(self._public_take(row, memo))
+            if not update:
+                lines.append(self._public_take(row, memo))
+        if update:
+            if req.review == "full" and any(row.transcript is None for rows in review.takes.values() for row in rows):
+                review.warning = review.warning or "Some saved takes have audio checks only."
+            return review, self._public_review(review_id, review)
         return review, {"id": review_id, "lines": lines, "warning": review.warning,
                         "settings": review.request.model_dump()}
 
@@ -1238,14 +1346,14 @@ class PipelineManager:
         return job
 
     def _run_render(self, job: JobState, req: RenderRequest | builder.MixRequest,
-                    action="render", review_id=None, variants=None, section=None) -> None:
+                    action="render", review_id=None, variants=None, section=None, update=None) -> None:
         try:
             with ExitStack() as staging:
                 if action == "session":
                     result = self._mix_session(job, req)
                 else:
                     result = self._render_audio(job, req, staging, action, review_id or job.id,
-                                                variants or {}, section)
+                                                variants or {}, section, update)
             job.progress = 1.0
             job.finish("done", result=result)
         except InterruptedError as exc:
@@ -1290,30 +1398,19 @@ class PipelineManager:
                 return {"filename": target.name, "output_mp3": str(target), "duration": duration,
                         "audio_url": f"/api/audio/{self.register_audio(target)}"}
 
-    def _render_audio(self, job, req, staging, action, review_id, variants, section=None):
+    def _render_audio(self, job, req, staging, action, review_id, variants, section=None, update=None):
         engine = catalog.TTS[req.tts]
-        script_text = req.script.strip()
-        if not script_text:
-            raise ValueError("Script is empty. Generate or enter a script before rendering.")
+        if update:
+            script_text, lint_info, variants = update.script, update.lint, update.variants
+        else:
+            if req.auto_lint:
+                job.stage = "Linting script before render..."
+                job.emit("status", {"stage": job.stage, "log": "Running lint auto-fix..."})
+            script_text, lint_info = prepare_script(req)
+        if fixes := lint_info["fixes"]:
+            job.emit("status", {"stage": job.stage, "log": f"Applied {len(fixes)} auto-fix(es)."})
 
-        lint_info: dict[str, Any] = {"fixes": [], "warnings": [], "errors": [], "applied": False}
-        if req.auto_lint:
-            job.stage = "Linting script before render..."
-            job.emit("status", {"stage": job.stage, "log": "Running lint auto-fix..."})
-            fixed, fixes, warnings, errors = lint_mod.lint_script(script_text)
-            lint_info = {
-                "fixes": fixes,
-                "warnings": warnings,
-                "errors": errors,
-                "applied": True,
-            }
-            if errors:
-                raise ValueError("Lint found blocking errors: " + "; ".join(errors))
-            script_text = fixed
-            if fixes:
-                job.emit("status", {"stage": job.stage, "log": f"Applied {len(fixes)} auto-fix(es)."})
-
-        persist = action in {"render", "export"}
+        persist = action in {"render", "export", "update"}
         out_dir = None
         stem = action
         if persist:
@@ -1356,6 +1453,8 @@ class PipelineManager:
         plan_path = folder / "review.json"
         if req.review != "off" or section:
             plan = {"action": action, "variants": variants, "words": req.review == "full"}
+            if update:
+                plan.update(update.worker_plan())
             if section and section.review_id:
                 import render
 
@@ -1387,7 +1486,7 @@ class PipelineManager:
 
         to_synthesize: int | None = None
         worker_action = "render" if action in ("preview", "section") else action
-        if section and section.review_id:
+        if (section and section.review_id) or (update and not update.summary["generate"]):
             worker_action = "export"  # Reviewed speech is strictly cache-only.
         for line in self._speech_lines(req.tts, voice, req.exaggeration, req.cfg_weight,
                                        script_path, output_mp3, cmd, job, req.profile,
@@ -1438,7 +1537,10 @@ class PipelineManager:
         if req.review != "off":
             snapshot = req.model_copy(update={"auto_lint": False, "script": script_text, "voice": voice,
                                               "filename": output_mp3.name, "output_dir": str(out_dir or folder)})
-            saved, review = self._review_result(review_id, snapshot, action, variants, plan_path)
+            saved, review = self._review_result(review_id, snapshot, action, variants, plan_path, update)
+            if update:
+                # Keep the original naming stem for the next update (mix-2, mix-3, ...).
+                saved.update_base = req.filename
 
         self._begin_publish(job)
         if section:
@@ -1590,6 +1692,11 @@ class OpenFolderRequest(BaseModel):
 class SetDefaultVoiceRequest(BaseModel):
     tts: catalog.TtsId = "qwen3"
     voice: str = Field(..., min_length=1)
+
+
+class ScriptUpdate(BaseModel):
+    script: str = Field(min_length=1)
+    auto_lint: bool = False
 
 
 class ReviewEdit(BaseModel):
@@ -2010,6 +2117,14 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
     def api_review(review_id: str, edit: ReviewEdit) -> dict[str, Any]:
         job = mgr.start_review_job(review_id, edit)
         return {"job_id": job.id, "kind": job.kind}
+
+    @application.post("/api/reviews/{review_id}/changes")
+    def api_script_changes(review_id: str, edit: ScriptUpdate):
+        return mgr.update_session(review_id, edit, preview=True)
+
+    @application.post("/api/reviews/{review_id}/update")
+    def api_update_session(review_id: str, edit: ScriptUpdate):
+        return mgr.update_session(review_id, edit, preview=False)
 
     @application.post("/api/jobs/{job_id}/cancel")
     def api_cancel_job(job_id: str) -> dict[str, Any]:
