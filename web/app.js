@@ -191,6 +191,17 @@
     return data;
   }
 
+  const preferences = createPreferences(apiFetch);
+  const checkPrompt = preferences.watch(els.promptInput);
+  const checkScript = preferences.watch(els.scriptInput);
+  const expansion = document.getElementById("expansion");
+  const developOptions = document.getElementById("develop-options");
+  try {
+    const saved = localStorage.getItem("hypno_expansion");
+    if ([...expansion.options].some(o => o.value === saved)) expansion.value = saved;
+  } catch { /* Optional preference */ }
+  expansion.onchange = () => remember("expansion", expansion.value);
+
   function formatDuration(seconds) {
     const s = Math.max(0, Math.round(seconds || 0));
     const m = Math.floor(s / 60);
@@ -206,6 +217,7 @@
   }
 
   function updateScriptStatsLocal() {
+    if (!state.busy) checkScript();
     const text = els.scriptInput.value || "";
     let lines = 0;
     let words = 0;
@@ -335,7 +347,7 @@
     speechReview.lock(waiting);
     qualityMode.disabled = waiting;
     els.generateBtn.disabled = waiting || !llm?.ready;
-    els.develop.disabled = els.revise.disabled = els.reviseMix.disabled = els.generateBtn.disabled;
+    developOptions.disabled = els.develop.disabled = els.revise.disabled = els.reviseMix.disabled = els.generateBtn.disabled;
     els.renderBtn.disabled = waiting || !engine?.ready || !selectedVoice();
     els.previewSelection.disabled = els.renderBtn.disabled;
     els.savedReview.disabled = waiting;
@@ -637,6 +649,8 @@
   }
 
   function updatePromptDirty() {
+    checkPrompt();
+    expansion.classList.toggle("hidden", els.promptMode.value === "brief");
     const snap = state.loadedPromptSnapshot;
     if (!snap) {
       els.promptDirty.classList.add("hidden");
@@ -1322,7 +1336,8 @@
   async function runWriting(develop, source, directions, handlers) {
     const {style, max_tokens, length, parts} = getCurrentPromptState();
     const body = {llm: els.llm.value, profile: els.profile.value, style, max_tokens, length, parts,
-      directions, ...(source.script ? {script: source.script} : source.original)};
+      directions, ...preferences.request(), ...(source.script ? {script: source.script} : source.original)};
+    if (develop) body.expansion = expansion.value;
     const url = develop ? "/api/prompts/develop" : source.script ? "/api/scripts/revise" : "/api/generate";
     if (!develop) {
       body.system_prompt = els.sysPromptInput.value.trim();
@@ -1348,6 +1363,7 @@
   }
 
   const openWriting = createWritingDialog({
+    preferences, expansion,
     run: runWriting,
     cancel: () => els.cancelJobBtn.click(),
     accept(develop, text, original, lint) {
@@ -1388,15 +1404,17 @@
     };
   }
 
-  els.develop.addEventListener("click", () => {
+  function developPrompt(autoStart) {
     const original = currentPrompt();
     if (!original.prompt) {
       showToast("Enter a few notes in Prompt first.", "error");
       els.promptInput.focus();
       return;
     }
-    openWriting({...writingOptions(), develop: true, sources: [{label: "Current prompt", original}]});
-  });
+    openWriting({...writingOptions(), develop: true, autoStart, sources: [{label: "Current prompt", original}]});
+  }
+  els.develop.addEventListener("click", () => developPrompt(true));
+  developOptions.addEventListener("click", () => developPrompt(false));
 
   function revise(fromMix) {
     if (!readyToWrite()) return;
@@ -1751,6 +1769,7 @@
     retryStartup.disabled = true;
     try {
       if (!await refreshStatus(true)) return;
+      preferences.load();
       loadReviews();
       await loadSystemPrompt(state.selectedStyle, els.sysPromptVariant.value);
       updateScriptStatsLocal();

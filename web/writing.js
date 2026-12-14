@@ -1,5 +1,5 @@
 // Drafts stay separate from the editors (and any open audio review) until accepted.
-function createWritingDialog({ run, cancel, accept }) {
+function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
   const field = name => document.getElementById("writing-" + name);
   const dialog = field("dialog");
   const source = field("source");
@@ -8,6 +8,19 @@ function createWritingDialog({ run, cancel, accept }) {
   const close = field("close");
   const use = field("use");
   const start = field("start");
+  const level = field("expansion");
+  level.replaceChildren(...[...expansion.options].map(option => option.cloneNode(true)));
+  level.onchange = () => {
+    expansion.value = level.value;
+    expansion.dispatchEvent(new Event("change"));
+    updateCount();
+  };
+  const again = () => start.click();
+  const checkDraft = preferences.watch(draft, again);
+  const checkDirections = preferences.watch(directions);
+  field("preferences").onclick = () => preferences.open("", undefined, result ? again : null);
+  const segmenter = new Intl.Segmenter(undefined, {granularity: "sentence"});
+  const ranges = {light: [4, 6], balanced: [8, 12], creative: [15, 20]};
   let session;
   let result;
   let running = false;
@@ -19,7 +32,16 @@ function createWritingDialog({ run, cancel, accept }) {
 
   function updateCount() {
     const words = draft.value.match(/\S+/g)?.length || 0;
-    field("count").textContent = words ? words + " words" : "";
+    const sentences = words && session.develop && !result?.structured
+      ? [...segmenter.segment(draft.value.trim())].length : 0;
+    const [min, max] = ranges[level.value];
+    const outside = sentences > 0 && (sentences < min || sentences > max);
+    const counts = [];
+    if (sentences) counts.push(sentences + (sentences === 1 ? " sentence" : " sentences"));
+    if (outside) counts.push("target " + min + "–" + max);
+    if (words) counts.push(words + (words === 1 ? " word" : " words"));
+    field("count").classList.toggle("badge", outside);
+    field("count").textContent = counts.join(" · ");
     use.disabled = !words;
   }
 
@@ -27,12 +49,15 @@ function createWritingDialog({ run, cancel, accept }) {
     running = busy;
     source.disabled = busy || !!result || session.sources.length === 1;
     directions.disabled = busy;
+    level.disabled = busy;
+    field("preferences").disabled = busy;
     start.disabled = busy;
     start.textContent = busy ? "Writing…" : result ? "Try again" : "Create draft";
     start.classList.toggle("primary", !result);
     close.textContent = busy ? "Cancel" : result ? "Discard" : "Close";
     use.classList.toggle("hidden", busy || !result);
     draft.readOnly = busy || !result;
+    checkDraft();
     updateCount();
   }
 
@@ -95,10 +120,11 @@ function createWritingDialog({ run, cancel, accept }) {
       },
       onDone(data) {
         result = data;
+        if (data.structured) level.classList.add("hidden");
         draft.value = session.develop ? data.prompt : data.script;
         draft.scrollTop = 0;
         controls(false);
-        status("Edit this draft or try again from the same source with new directions.");
+        status("Select text to save a preference, edit the draft or try again from the same source.");
       },
     });
   });
@@ -111,9 +137,13 @@ function createWritingDialog({ run, cancel, accept }) {
     use.textContent = session.develop ? "Use prompt" : "Use script";
     source.replaceChildren(...session.sources.map(item => new Option(item.label)));
     directions.value = draft.value = "";
+    checkDirections();
+    level.value = expansion.value;
+    level.classList.toggle("hidden", !session.develop || expansion.classList.contains("hidden"));
     showSource();
     controls(false);
     dialog.showModal();
-    directions.focus();
+    if (session.autoStart) start.click();
+    else directions.focus();
   };
 }

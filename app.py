@@ -25,16 +25,17 @@ from typing import Any, Literal
 
 import requests
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 import generate as gen_mod
 import lint as lint_mod
 import run_session as session_mod
 import model_catalog as catalog
 import vocal_echo
+import writing_preferences as prefs
 from speech_worker import SpeechWorker
 from studio_files import (
     AudioReview, PromptSource, RenderRequest, ReviewTake, available_stem, file_hash,
@@ -583,6 +584,7 @@ class PipelineManager:
     """Owns llama-server lifecycle, active job coordination, and rendered MP3 registry."""
 
     def __init__(self, llm_port: int = 8080, ngl: int | None = None, tts_idle_seconds: int = 300) -> None:
+        self.preferences = prefs.PreferenceStore()
         self.speech = SpeechWorker(tts_idle_seconds)
         self._llama_profile = "balanced"
         self.llm_port = llm_port
@@ -732,16 +734,17 @@ class PipelineManager:
                     req.mode == "auto" and try_parse_structured_brief(req.prompt) is not None
                 )
                 system, user = gen_mod.build_development_prompts(
-                    req.prompt, req.directions, req.style, length_key, req.no_intro_outro, structured, parts=req.parts
+                    req.prompt, req.directions, req.style, length_key, req.no_intro_outro, structured,
+                    parts=req.parts, expansion=req.expansion,
                 )
                 job.stage = "Developing prompt…"
                 job.emit("status", {"stage": job.stage})
-                draft = self._stream_draft(job, system, user, 2048 if structured else 1024)
+                draft = self._stream_draft(job, req.personalize(system), user, 2048 if structured else 1024)
                 if structured and try_parse_structured_brief(draft) is None:
                     raise ValueError("The model returned an invalid Markdown brief. Try again or choose Freeform.")
                 job.stage = "Prompt ready"
                 job.progress = 1.0
-                job.finish("done", result={"prompt": draft, "llm": req.llm})
+                job.finish("done", result={"prompt": draft, "llm": req.llm, "structured": structured})
                 return
 
             if isinstance(req, ReviseScriptRequest):
@@ -749,7 +752,7 @@ class PipelineManager:
                 job.emit("status", {"stage": job.stage})
                 user = gen_mod.build_revision_prompt(req.script, req.directions, req.no_intro_outro, req.parts, req.style)
                 # A loaded script can be much longer than the current session preset.
-                raw_script = self._stream_draft(job, req.system_prompt, user, 8192)
+                raw_script = self._stream_draft(job, req.personalize(req.system_prompt), user, 8192)
                 mode_used = "revision"
             else:
                 raw_script, mode_used = self._generate_from_prompt(job, req, length_key)
@@ -834,7 +837,7 @@ class PipelineManager:
             parts=req.parts,
         )
         return self._stream_draft(
-            job, req.system_prompt, gen_mod.with_directions(user_prompt, req.directions), req.max_tokens,
+            job, req.personalize(req.system_prompt), gen_mod.with_directions(user_prompt, req.directions), req.max_tokens,
             expected_parts=req.parts if "parts" in req.model_fields_set else None,
         )
 
@@ -907,7 +910,7 @@ class PipelineManager:
         try:
             outline_text, _, elapsed = stream_chat_completion(
                 base_url=self.llm_base_url,
-                system_prompt=planner_sys,
+                system_prompt=req.personalize(planner_sys),
                 user_prompt=gen_mod.with_directions(planner_user, req.directions),
                 max_tokens=1024,
                 cancel_event=job.cancel_event,
@@ -1008,7 +1011,7 @@ class PipelineManager:
                 try:
                     text, chunks, elapsed = stream_chat_completion(
                         base_url=self.llm_base_url,
-                        system_prompt=req.system_prompt.strip(),
+                        system_prompt=req.personalize(req.system_prompt.strip()),
                         user_prompt=gen_mod.with_directions(user_prompt, req.directions),
                         max_tokens=max_tokens,
                         cancel_event=job.cancel_event,
@@ -1476,10 +1479,18 @@ class WritingRequest(PartSelection):
     style: Literal["classic", "mantra", "identity"] = "classic"
     max_tokens: int = Field(default=3072, ge=256, le=8192)
     length: Literal["short", "standard", "long"] | None = None
+    session_rules: list[prefs.Rule] = Field(default_factory=list, exclude=True, repr=False)
+    paused_rules: set[uuid.UUID] = Field(default_factory=set, exclude=True, repr=False)
+    _global_rules: list[prefs.Rule] = PrivateAttr(default_factory=list)
+
+    def personalize(self, system: str) -> str:
+        rules = [r for r in self._global_rules if r.id not in self.paused_rules]
+        return prefs.personalize(system, rules + self.session_rules)
 
 
 class DevelopPromptRequest(WritingRequest, PromptSource):
     directions: str = ""
+    expansion: gen_mod.Expansion = "balanced"
 
 
 class ScriptRequest(WritingRequest):
@@ -1590,6 +1601,30 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     application = FastAPI(title="Hypno Studio", lifespan=lifespan)
     application.state.manager = mgr
+
+    def local_writer(request: Request) -> bool:
+        # A Studio instance deliberately bound to a LAN must not share the owner's profile.
+        return bool(request.client and request.client.host in {"127.0.0.1", "::1"}
+                    and request.url.hostname in {"localhost", "127.0.0.1", "::1"}
+                    and request.headers.get("sec-fetch-site", "same-origin") == "same-origin")
+
+    @application.exception_handler(prefs.ProfileError)
+    async def preference_error(request: Request, exc: prefs.ProfileError):
+        return JSONResponse({"detail": str(exc)}, status_code=409, headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/writing-preferences")
+    def read_preferences(request: Request, response: Response) -> prefs.Profile:
+        if not local_writer(request):
+            raise HTTPException(403, "Writing preferences are only available on this computer.")
+        response.headers["Cache-Control"] = "no-store"
+        return mgr.preferences.read()
+
+    @application.put("/api/writing-preferences")
+    def save_preferences(request: Request, response: Response, profile: prefs.Profile) -> prefs.Profile:
+        if not local_writer(request):
+            raise HTTPException(403, "Writing preferences are only available on this computer.")
+        response.headers["Cache-Control"] = "no-store"
+        return mgr.preferences.save(profile)
 
     @application.get("/api/status")
     def api_status() -> dict[str, Any]:
@@ -1829,20 +1864,23 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "stats": compute_script_stats(fixed),
         }
 
-    @application.post("/api/generate")
-    def api_generate(req: GenerateRequest) -> dict[str, Any]:
+    def start_writing(request: Request, req: WritingRequest) -> dict[str, Any]:
+        if local_writer(request):
+            req._global_rules = mgr.preferences.read().rules
         job = mgr.start_generate_job(req)
         return {"job_id": job.id, "kind": job.kind}
+
+    @application.post("/api/generate")
+    def api_generate(request: Request, req: GenerateRequest) -> dict[str, Any]:
+        return start_writing(request, req)
 
     @application.post("/api/prompts/develop")
-    def api_develop_prompt(req: DevelopPromptRequest) -> dict[str, Any]:
-        job = mgr.start_generate_job(req)
-        return {"job_id": job.id, "kind": job.kind}
+    def api_develop_prompt(request: Request, req: DevelopPromptRequest) -> dict[str, Any]:
+        return start_writing(request, req)
 
     @application.post("/api/scripts/revise")
-    def api_revise_script(req: ReviseScriptRequest) -> dict[str, Any]:
-        job = mgr.start_generate_job(req)
-        return {"job_id": job.id, "kind": job.kind}
+    def api_revise_script(request: Request, req: ReviseScriptRequest) -> dict[str, Any]:
+        return start_writing(request, req)
 
     @application.post("/api/render")
     def api_render(req: RenderRequest) -> dict[str, Any]:

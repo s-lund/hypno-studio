@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <header class="topbar">
@@ -101,10 +101,21 @@
           <select id="brief-select" class="compact" aria-label="Load existing brief"><option>Load brief…</option></select>
         </div>
         <textarea id="prompt-input" rows="6" placeholder="Describe the session you want to create."></textarea>
-        <div class="row">
+        <div class="row develop-tools">
           <button class="btn writing-action" id="develop-prompt" disabled>Develop prompt</button>
+          <select class="compact" id="expansion" aria-label="Freeform expansion" title="Expansion for freeform prompts">
+            <option value="light">Light · 4–6 sentences</option>
+            <option value="balanced" selected>Balanced · 8–12 sentences</option>
+            <option value="creative">Creative · 15–20 sentences</option>
+          </select>
+        </div>
+        <div class="row develop-tools">
+          <button class="text-btn" id="develop-options" disabled>Start with directions…</button>
           <button class="text-btn hidden" id="restore-prompt">Restore prompt</button>
         </div>
+        <button class="row preferences-link" id="preferences-open">
+          <span>My preferences</span><small id="preferences-count">Local</small>
+        </button>
       </div>
 
       <details>
@@ -359,6 +370,10 @@
         <textarea id="writing-draft" placeholder="Your draft will appear here. You can edit it before using it." readonly></textarea>
       </div>
     </div>
+    <div class="row develop-tools">
+      <button class="text-btn" id="writing-preferences">My preferences</button>
+      <select class="compact" id="writing-expansion" aria-label="Freeform expansion"></select>
+    </div>
     <div class="field">
       <label id="writing-label" for="writing-directions">What should change?</label>
       <textarea id="writing-directions" rows="2" autofocus></textarea>
@@ -371,9 +386,54 @@
       <button class="btn primary hidden" id="writing-use">Use script</button>
     </div>
   </dialog>
+  <dialog id="preferences-dialog" aria-labelledby="preferences-title">
+    <div class="row">
+      <h2 id="preferences-title">My preferences</h2>
+      <button class="btn" id="preferences-close">Close</button>
+    </div>
+    <p class="hint">Global preferences stay in your local user profile. Tab preferences and pauses clear on refresh.</p>
+    <div id="preferences-library" class="field">
+      <button class="btn writing-action" id="preferences-add">+ Add preference</button>
+      <div id="preferences-list"></div>
+    </div>
+    <form class="field hidden" id="preferences-form" autocomplete="off">
+      <div class="pair">
+        <label>Preference
+          <select id="preferences-kind">
+            <option value="avoid">Never</option>
+            <option value="prefer">Prefer</option>
+            <option value="include">Include when relevant</option>
+          </select>
+        </label>
+        <label>Apply to
+          <select id="preferences-scope">
+            <option value="global">All sessions</option>
+            <option value="tab">This tab only</option>
+          </select>
+        </label>
+      </div>
+      <label id="preferences-match-label">Avoid
+        <select id="preferences-match">
+          <option value="concept">Underlying idea, including paraphrases</option>
+          <option value="exact">Exact wording</option>
+        </select>
+      </label>
+      <label for="preferences-text" id="preferences-label">Idea to avoid</label>
+      <textarea id="preferences-text" rows="3" maxlength="400" required spellcheck="false"></textarea>
+      <p class="hint" id="preferences-help"></p>
+      <div class="row">
+        <button type="button" class="text-btn" id="preferences-back">Cancel</button>
+        <span class="grow"></span>
+        <button class="btn" type="submit" id="preferences-save">Save</button>
+        <button class="btn primary" type="submit" id="preferences-retry">Save &amp; try again</button>
+      </div>
+    </form>
+    <p class="hint err" role="alert" id="preferences-error"></p>
+  </dialog>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/static/review.js?v=8"></script>
-  <script src="/static/writing.js?v=1"></script>
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/preferences.js?v=1"></script>
+  <script src="/static/writing.js?v=2"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

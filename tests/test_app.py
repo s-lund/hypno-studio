@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from itertools import combinations
 from pathlib import Path
 from unittest import mock
@@ -175,8 +176,10 @@ class TestHelpers(unittest.TestCase):
 class TestAppAPI(unittest.TestCase):
     def setUp(self) -> None:
         self.mgr = app_mod.PipelineManager(llm_port=18080)
+        self.profile_path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "profile.json"
+        self.mgr.preferences = app_mod.prefs.PreferenceStore(self.profile_path)
         self.fastapi_app = app_mod.create_app(self.mgr)
-        self.client = TestClient(self.fastapi_app)
+        self.client = TestClient(self.fastapi_app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
     def test_static_and_index_served(self) -> None:
         r_idx = self.client.get("/")
@@ -507,6 +510,7 @@ class TestAppAPI(unittest.TestCase):
             "output/session_chunks/chunks.json",
             "cache/line_hash.wav",
             "studio_settings.json",
+            "writing_preferences.json",
             "stray_recording.mp3",
             "stray_audio.wav",
             "stray_audio.flac",
@@ -604,6 +608,85 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(load.call_args.args[1:], (body["llm"], body["profile"]))
         return events[-1][1]["result"], [c.kwargs for c in completion.call_args_list]
 
+    def test_expansion_targets_are_independent_of_duration_and_briefs(self):
+        body = dict(prompt="Rain", llm="qwen4", profile="speed", length="long")
+        for level, target in [("light", "4–6"), ("balanced", "8–12"), ("creative", "15–20")]:
+            _, calls = self.writing_job("/api/prompts/develop", dict(body, expansion=level), "Rain.")
+            self.assertIn(target, calls[0]["system_prompt"])
+        self.assertEqual(self.client.post("/api/prompts/develop", json=dict(body, expansion="huge")).status_code, 422)
+        result, calls = self.writing_job("/api/prompts/develop", dict(body, mode="brief"), "## Sections\n### Main\nRain.")
+        self.assertTrue(result["structured"])
+        self.assertNotIn("8–12", calls[0]["system_prompt"])
+
+    def test_profile_privacy_validation_and_persistence(self):
+        url = "/api/writing-preferences"
+        initial = self.client.get(url)
+        self.assertEqual(initial.headers["cache-control"], "no-store")
+        self.assertEqual(initial.json()["rules"], [])
+        self.assertFalse(self.profile_path.exists())
+        rule = dict(id=str(uuid.uuid4()), kind="avoid", text="Tin bells", match="exact")
+        saved = self.client.put(url, json=dict(rules=[rule]))
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(app_mod.prefs.PreferenceStore(self.profile_path).read().rules[0].text, "Tin bells")
+        self.assertEqual(self.client.put(url, json=initial.json()).status_code, 409)
+        for invalid in ([rule, dict(rule, id=str(uuid.uuid4()), text="TIN   bells")],
+                        [dict(rule, text="   ")], [dict(rule, kind="prefer")]):
+            self.assertEqual(self.client.put(url, json=dict(rules=invalid)).status_code, 422)
+        for header in [{"host": "other.invalid"}, {"sec-fetch-site": "cross-site"}]:
+            self.assertEqual(self.client.get(url, headers=header).status_code, 403)
+        remote = TestClient(self.fastapi_app, base_url="http://127.0.0.1")
+        self.assertEqual(remote.get(url).status_code, 403)
+        self.assertEqual(remote.put(url, json=saved.json()).status_code, 403)
+        with mock.patch.object(Path, "replace", side_effect=PermissionError()):
+            self.assertEqual(self.client.put(url, json=dict(saved.json(), rules=[])).status_code, 409)
+        self.assertEqual(self.client.get(url).json(), saved.json())
+        self.assertEqual(list(self.profile_path.parent.iterdir()), [self.profile_path])
+        self.profile_path.write_text("corrupt-private-data")
+        for resp in (self.client.get(url), self.client.put(url, json=initial.json()),
+                     self.client.post("/api/prompts/develop", json={"prompt": "Sunset"})):
+            self.assertEqual(resp.status_code, 409)
+            self.assertNotIn("corrupt-private-data", resp.text)
+        self.assertEqual(self.profile_path.read_text(), "corrupt-private-data")
+
+    def test_private_preferences_across_all_writing_paths(self):
+        def rule(kind, text, **kwargs):
+            return dict(id=str(uuid.uuid4()), kind=kind, text=text, **kwargs)
+
+        rules = [rule("avoid", "Tin bells"), rule("prefer", "Quiet ripples"),
+                 rule("avoid", "Bird song", match="exact"), rule("include", "Distant lights", enabled=False),
+                 rule("avoid", "High cliffs")]
+        temp = rule("include", "Low clouds")
+        self.client.put("/api/writing-preferences", json={"rules": rules}).raise_for_status()
+        body = dict(prompt="Rain", system_prompt="Format", directions="Quieter", llm="qwen4", profile="speed",
+                    session_rules=[temp], paused_rules=[rules[-1]["id"]])
+        brief = "## Sections\n### First\nWaves.\n### Second\nSand."
+        for url, options in [
+            ("/api/prompts/develop", {}), ("/api/scripts/revise", dict(script="Rain.")),
+            ("/api/generate", {}), ("/api/generate", dict(length="short")),
+            ("/api/generate", dict(mode="brief", prompt=brief)), ("/api/generate", dict(length="long")),
+        ]:
+            result, calls = self.writing_job(url, dict(body, **options), "Light rain.")
+            if options.get("length") == "long":
+                self.assertGreater(len(calls), 1)  # Planner and fallback sections.
+            for call in calls:
+                for entry in rules[:3] + [temp]:
+                    self.assertIn(entry["text"], call["system_prompt"])
+                    self.assertNotIn(entry["text"], call["user_prompt"])
+                    self.assertNotIn(entry["text"], json.dumps(result))
+                for entry in rules[3:]:
+                    self.assertNotIn(entry["text"], call["system_prompt"])
+        self.assertNotIn(temp["text"], self.profile_path.read_text())
+        self.assertNotIn(temp["text"], app_mod.GenerateRequest(**body).model_dump_json())
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(app_mod, "SCRIPTS_DIR", Path(td)), \
+                mock.patch.object(app_mod, "SAVED_PROMPTS_DIR", Path(td)):
+            self.client.post("/api/scripts/save", json=dict(filename="draft", script="Rain.", original_prompt=body)).raise_for_status()
+            self.client.post("/api/prompts/save", json=dict(body, name="notes")).raise_for_status()
+            files = list(Path(td).glob("*.json"))
+            self.assertEqual(len(files), 2)
+            for path in files:
+                for entry in rules + [temp]:
+                    self.assertNotIn(entry["text"], path.read_text())
+
     def test_develop_notes_without_script_instructions_or_lint(self):
         body = dict(prompt="Rain on a roof", directions="Use a gentle rhythm", style="mantra",
                     llm="gemma4", profile="background", no_intro_outro=True)
@@ -612,6 +695,9 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(result["prompt"], draft)
         self.assertNotIn("script", result)
         self.assertIn("writing prompt", calls[0]["system_prompt"])
+        self.assertIn("8–12", calls[0]["system_prompt"])
+        self.assertIn("Never address the listener", calls[0]["user_prompt"])
+        self.assertFalse(result["structured"])
         for item in (body["prompt"], body["directions"], "mantra", "Omit the intro"):
             self.assertIn(item, calls[0]["user_prompt"])
 

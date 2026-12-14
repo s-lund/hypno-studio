@@ -42,7 +42,7 @@ Freeform length applies to the selected piece. Markdown briefs keep the word tar
 
 ### Develop a prompt and revise a script
 
-1. Type a few notes in **Prompt** and click **Develop prompt**. Optionally add a direction like “Focus on the rhythm of rain and leave the setting vague.” The selected local text model drafts a fuller prompt. **Markdown brief** can turn notes into sections. **Auto-detect** keeps an existing brief structured.
+1. Type a few notes in **Prompt** and click **Develop prompt** to draft immediately, or **Start with directions** to add guidance first. For plain text, **Balanced** aims for about ten short sentences (8–12), **Light** for 4–6 and **Creative** for 15–20. Studio remembers this choice separately from audio length. **Markdown brief** can turn notes into sections. **Auto-detect** keeps an existing brief structured. Sentence targets only apply to plain text.
 2. Compare the draft with your notes. Edit it, **Try again** from the same source, or choose **Use prompt**. You can develop it again, restore the previous prompt, save a version in the prompt library or **Generate script**.
 3. Click **Revise script** in the editor or **Revise script from this mix** under the audio player, including after opening a saved review. Choose a starting point and describe your changes. For example, “Keep the opening and replace the countdown with a quiet ending.”
 
@@ -55,6 +55,18 @@ Freeform length applies to the selected piece. Markdown briefs keep the word tar
 Both script paths use the current writing options and style. **Use script** puts the draft in the editor. **Restore** brings back the previous editor text. Cancelling or discarding a draft leaves both editors alone. No writing action starts a render or changes existing audio or reviews.
 
 Studio keeps the original prompt text and format with new generated scripts, including after script edits and revisions. **Save script** and audio exports write a matching `scripts/<name>.prompt.json` when a prompt is known. Saved reviews also keep this information. These copies stay local and independent of the prompt library. Older files and pasted scripts without a recorded prompt can still be revised directly.
+
+### My preferences
+
+Select text in a prompt, draft or script and choose **Avoid this**, **Prefer this** or **Include this**. Edit the selection into a short rule and save it. In a draft, **Save & try again** reruns the original source with the new rule. Discarding the draft leaves the rule in place. Studio only remembers preferences you explicitly save.
+
+- **Never** covers an idea by default. Choose **Exact wording** to flag a specific word or phrase in the editor. Click a warning to select the first match. Matching ignores case and extra whitespace. The model handles meaning and paraphrases, so review the result.
+- **Include** asks for something when relevant. **Prefer** gives a softer suggestion. Exclusions take priority, followed by session directions, inclusions and preferences.
+- Open **My preferences** to add, edit, disable or delete rules. **Pause here** suspends one global rule in this tab. Pauses and **This tab only** rules last across drafts until you refresh or close the tab.
+
+Global rules apply to local Studio prompt development, script generation (including outlines and individual sections) and revision. The CLI and audio renderer do not read them. On Windows, Studio stores the profile as plain text in `%LOCALAPPDATA%\HypnoStudio\writing_preferences.json`, outside the project. Anyone with access to that account or local Studio instance may be able to read it. Use the default loopback address. Keep personal rules out of the system prompt editor, which writes to Git-tracked templates.
+
+Studio sends active rules to the local model separately from your notes and omits the rule list from saved prompts, script metadata and reviews. Generated text can still reflect or repeat a rule. Check the content before sharing it.
 
 ### Preview a passage
 
@@ -209,4 +221,4 @@ To change the memory allowance without repeating the benchmark, use the saved re
 
 Studio stores briefs in `briefs/`, prompt versions in `saved_prompts/`, scripts in `scripts/` and finished audio in `output/` by default. Built-in prompt templates live in `prompts/`. Keep a separate copy of personal files when moving the project.
 
-Run the automated checks with `.\.venv\Scripts\python.exe -m unittest discover -s tests`. The tests use temporary files and simulated model calls.
+Run the automated checks with `.\.venv\Scripts\python.exe -m unittest discover -s tests`. The tests use temporary files and simulated model calls. Run `node --test tests/test_preferences.cjs` to check exact wording matches.

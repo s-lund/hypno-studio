@@ -392,9 +392,18 @@ def apply_brief_options(
     return SessionBrief(title=brief.title, overall_notes=brief.overall_notes, sections=scaled)
 
 
+Expansion = Literal["light", "balanced", "creative"]
+EXPANSIONS = {
+    "light": "Aim for 5 short sentences (4–6). Clarify and organize only the ideas already present.",
+    "balanced": "Aim for 10 short, clear sentences (8–12). Develop only closely related ideas.",
+    "creative": "Aim for 16 short sentences (15–20). Explore a few new angles within the original goal.",
+}
+
+
 def build_development_prompts(prompt: str, directions: str, style: str, length_key: str,
                               no_intro_outro: bool, structured: bool,
-                              parts: list[SessionPart] | None = None) -> tuple[str, str]:
+                              parts: list[SessionPart] | None = None,
+                              expansion: Expansion = "balanced") -> tuple[str, str]:
     """Develop notes for the writer, keeping script generation a separate decision."""
     system = (
         "You are a creative editor planning a narrated session for one speaker. "
@@ -403,8 +412,8 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
         "and imagery through words and pacing. Leave out audio production instructions. "
         "Never write the spoken script, delivery tags, a preamble, commentary or code fences. "
         "Keep the user's intent, boundaries and specific details. Follow their new directions "
-        "where they change the notes. Fill gaps with concrete imagery, tone, pacing and a coherent "
-        "progression that fits this session. Avoid generic filler."
+        "where they change the notes. Do not invent personal circumstances, unrelated goals, "
+        "restrictions or commitments. Avoid generic filler."
     )
     if structured:
         system += (
@@ -414,7 +423,11 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
             "unless directed otherwise. New sections should total about 550 words before length scaling."
         )
     else:
-        system += " Write one to three concise paragraphs of plain text, without headings."
+        system += (
+            " Write plain text without headings or lists. " + EXPANSIONS[expansion]
+            + " Each sentence is a short instruction to the writer. Use one idea and about 6 to 12 "
+            "words per sentence. The session duration does not change this target."
+        )
     styles = {
         "classic": "classic guided trance with relaxation and suggestions",
         "mantra": "mantras and short affirmations with pauses for repetition",
@@ -427,6 +440,14 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
     user += f"\n\nNotes:\n{prompt.strip()}"
     if directions.strip():
         user += f"\n\nNew directions:\n{directions.strip()}"
+    if not structured:
+        user += (
+            "\n\nReturn only the expanded notes for the writer. " + EXPANSIONS[expansion]
+            + " Put each short sentence on its own line without numbering. Start with editing verbs "
+            "such as Describe, Emphasize, Keep, Mention or Avoid. Example of the requested style: "
+            "'Describe the setting in simple terms. Keep the tone warm.' "
+            "Never address the listener or write dialogue. Limit each sentence to 12 words."
+        )
     return system, user
 
 

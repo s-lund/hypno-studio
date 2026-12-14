@@ -168,7 +168,7 @@ details[open] summary::after { transform: rotate(225deg); margin-bottom: -2px; }
 .editor-foot { padding: 8px 12px; border-top: 1px solid var(--line); flex-wrap: wrap; }
 #script-stats { font-variant-numeric: tabular-nums; }
 .writing-action { color: var(--violet); }
-#writing-dialog {
+#writing-dialog, #preferences-dialog {
   width: min(940px, 96vw);
   max-height: 94dvh;
   padding: clamp(14px, 2vw, 26px);
@@ -178,8 +178,26 @@ details[open] summary::after { transform: rotate(225deg); margin-bottom: -2px; }
   border-radius: 16px;
   box-shadow: 0 16px 70px #0007;
 }
-#writing-dialog::backdrop { background: #070811bb; }
-#writing-dialog[open] { display: grid; gap: 14px; }
+#writing-dialog::backdrop, #preferences-dialog::backdrop { background: #070811bb; }
+#writing-dialog[open], #preferences-dialog[open] { display: grid; gap: 14px; }
+.develop-tools, .preference-tools, #preferences-form .row { flex-wrap: wrap; }
+.develop-tools .compact { max-width: 100%; }
+.preferences-link { font-size: 13px; font-weight: 550; color: var(--violet); padding: 6px 0; }
+.preference-tools { gap: 12px; justify-content: flex-start; }
+.preference-tools .text-btn:first-of-type { color: var(--red); }
+.preference-warning { text-align: left; color: var(--warn); font-size: 13px; }
+.preference-warning:hover { text-decoration: underline; }
+.editor-box .preference-tools, .editor-box .preference-warning { padding: 5px 12px; }
+#preferences-dialog { width: min(580px, 96vw); }
+#preferences-dialog h3 { font-size: 14px; margin: 14px 0 2px; color: var(--violet); }
+#preferences-list .row { flex-wrap: wrap; padding: 10px 0; border-bottom: 1px solid var(--line); }
+#preferences-list label { flex: 1 1 180px; overflow-wrap: anywhere; }
+#preferences-list .btn-danger { color: var(--red); }
+#preferences-list small { display: block; }
+#preferences-error:empty { display: none; }
+#preferences-text { min-height: 88px; }
+#preferences-form { gap: 12px; }
+#preferences-dialog[aria-busy=true] { pointer-events: none; opacity: .8; }
 #writing-dialog > .row { flex-wrap: wrap; }
 #writing-context { margin-top: -8px; }
 .drafts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
