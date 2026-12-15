@@ -687,6 +687,7 @@ class SessionUpdate:
     kept: dict[int, list[ReviewTake]]
     variants: dict[int, str]
     retimed: set[int]
+    dismissed: dict[int, list[str]] = field(default_factory=dict)
 
     def worker_plan(self):
         import render
@@ -723,10 +724,15 @@ def plan_update(review: AudioReview, req: RenderRequest) -> SessionUpdate:
     kept = {i: review.takes[old] for i, old in matches.items()}
     variants = {i: review.selected[old] for i, old in matches.items() if review.selected.get(old)}
     retimed = {i for i, rows in kept.items() if lines[i - 1].speed != rows[0].speed}
+    dismissed = {
+        i: list(review.dismissed[old])
+        for i, old in matches.items()
+        if i not in retimed and review.dismissed.get(old)
+    }
     # A new occurrence can also hit the shared cache. Only distinct misses need speech.
     new_keys = {key for i, key in enumerate(keys, 1) if i not in kept}
     summary["generate"] = sum(keys[i] in new_keys for i in missing)
-    return SessionUpdate(script, lint, summary, kept, variants, retimed)
+    return SessionUpdate(script, lint, summary, kept, variants, retimed, dismissed)
 
 
 class PipelineManager:
@@ -1337,6 +1343,31 @@ class PipelineManager:
             except OSError as exc:
                 raise HTTPException(500, "Could not save your selection. Check free disk space.") from exc
 
+    def set_flag_dismissed(self, review_id: str, choice: TakeDismissal) -> dict[int, list[str]]:
+        with self._lock:
+            review = self._get_review(review_id)
+            if choice.take not in review.allowed.get(choice.line, {}):
+                raise HTTPException(400, "Choose a take from the matching line in this review.")
+            if self.get_active_job():
+                raise HTTPException(409, "Wait for the current job before updating flags.")
+            dismissed = {line: list(takes) for line, takes in review.dismissed.items()}
+            current = dismissed.get(choice.line, [])
+            if choice.dismissed:
+                if choice.take not in current:
+                    current.append(choice.take)
+                dismissed[choice.line] = current
+            else:
+                current = [take for take in current if take != choice.take]
+                if current:
+                    dismissed[choice.line] = current
+                else:
+                    dismissed.pop(choice.line, None)
+            try:
+                self._save_review(review_id, review.model_copy(update={"dismissed": dismissed}))
+            except OSError as exc:
+                raise HTTPException(500, "Could not save your flag status. Check free disk space.") from exc
+            return dismissed
+
     def _public_take(self, row, memo):
         import render
 
@@ -1355,8 +1386,8 @@ class PipelineManager:
             original["alternatives"] = [self._public_take(row, memo) for row in takes[1:]]
             lines.append(original)
         return {"id": review_id, "lines": lines, "selected": review.selected,
-                "exported": review.exported, "warning": review.warning,
-                "settings": review.request.model_dump()}
+                "exported": review.exported, "dismissed": review.dismissed,
+                "warning": review.warning, "settings": review.request.model_dump()}
 
     def reopen_review(self, review_id):
         review = self._get_review(review_id)
@@ -1431,6 +1462,8 @@ class PipelineManager:
         if action in ("export", "update"):
             review.selected = review.exported = variants
             review.filename = req.filename
+        if update:
+            review.dismissed = {i: list(takes) for i, takes in update.dismissed.items()}
         review.warning = report.get("warning") or review.warning
         lines = []
         memo = {}
@@ -1467,8 +1500,8 @@ class PipelineManager:
             if req.review == "full" and any(row.transcript is None for rows in review.takes.values() for row in rows):
                 review.warning = review.warning or "Some saved takes have audio checks only."
             return review, self._public_review(review_id, review)
-        return review, {"id": review_id, "lines": lines, "warning": review.warning,
-                        "settings": review.request.model_dump()}
+        return review, {"id": review_id, "lines": lines, "dismissed": review.dismissed,
+                        "warning": review.warning, "settings": review.request.model_dump()}
 
     def start_section(self, source: builder.NewSection) -> JobState:
         with self._lock:
@@ -1913,6 +1946,12 @@ class ExportNameRequest(BaseModel):
 class TakeChoice(BaseModel):
     line: int
     take: str
+
+
+class TakeDismissal(BaseModel):
+    line: int
+    take: str
+    dismissed: bool = True
 
 
 def open_native_folder_dialog(initial_dir: str | None = None) -> str | None:
@@ -2456,6 +2495,11 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
     def api_select_take(review_id: str, choice: TakeChoice) -> dict[str, bool]:
         mgr.select_take(review_id, choice)
         return {"saved": True}
+
+    @application.put("/api/reviews/{review_id}/dismiss")
+    def api_dismiss_flag(review_id: str, choice: TakeDismissal) -> dict[str, Any]:
+        dismissed = mgr.set_flag_dismissed(review_id, choice)
+        return {"saved": True, "dismissed": dismissed}
 
     @application.post("/api/reviews/{review_id}")
     def api_review(review_id: str, edit: ReviewEdit) -> dict[str, Any]:

@@ -164,7 +164,7 @@
   const speechReview = createSpeechReview({
     mix: els.audioPlayer, sample: sampleAudio, passage: els.passagePlayer,
     layers: studioLayers.audio, stopLayers: () => studioLayers.stop(),
-    submit: submitReview, saveChoice: saveTakeChoice, notify: showToast,
+    submit: submitReview, saveChoice: saveTakeChoice, saveDismissal: saveFlagDismissal, notify: showToast,
   });
   const qualityMode = document.getElementById("quality-mode");
   const updatePanel = document.getElementById("session-update");
@@ -1949,6 +1949,19 @@
     try {
       await apiFetch("/api/reviews/" + encodeURIComponent(id) + "/selection", {
         method: "PUT", keepalive: true, body: JSON.stringify({line, take}),
+      });
+    } finally {
+      state.savingTake = false;
+      updateControls();
+    }
+  }
+
+  async function saveFlagDismissal(id, line, take, dismissed) {
+    state.savingTake = true;
+    updateControls();
+    try {
+      await apiFetch("/api/reviews/" + encodeURIComponent(id) + "/dismiss", {
+        method: "PUT", keepalive: true, body: JSON.stringify({line, take, dismissed}),
       });
     } finally {
       state.savingTake = false;

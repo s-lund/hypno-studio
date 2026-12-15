@@ -51,14 +51,39 @@ class QualityChecks(unittest.TestCase):
         self.assertTrue(check("Clouds", "Plows"))
         self.assertTrue(check("Softly", ""))
 
+    def test_words_normalizes_contractions_numbers_compounds_and_spelling(self):
+        check = audio_review.word_issues
+        # Contractions vs expanded forms
+        self.assertEqual(check("You're safe and you can't hurry.", "You are safe and you cannot hurry."), [])
+        self.assertEqual(check("It's okay, let's breathe.", "It is ok, let us breathe."), [])
+        self.assertEqual(check("We'll rest because I've settled in.", "We will rest because I have settled in."), [])
+        # Numbers & ordinals: digits vs spelled out
+        self.assertEqual(check("Count from five down to one.", "Count from 5 down to 1."), [])
+        self.assertEqual(check("On the third breath, count twenty-one.", "On the 3rd breath, count 21."), [])
+        self.assertEqual(check("One hundred calm moments.", "100 calm moments."), [])
+        # Compound word boundaries & US/UK spelling equivalents
+        self.assertEqual(check("Drift into an alright calm.", "Drift in to an all right calm."), [])
+        self.assertEqual(check("Visualise grey clouds towards the centre.", "Visualize gray clouds toward the center."), [])
+        # Genuine discrepancies still flag
+        self.assertEqual(check("Count from five down to one.", "Count from 4 down to 1."), ["Possible wording change"])
+        self.assertEqual(check("Drift deeply into calm.", "Drift into calm."), ["Possibly missing words"])
+        self.assertEqual(check("You're calm.", "You are very calm."), ["Possible extra or repeated words"])
+
     def test_audio_signals(self):
-        def check(samples, text="Simple test"):
-            return " ".join(audio_review.signal_issues(samples, 1000, text, 1))
+        def check(samples, text="Simple test", speed=1):
+            return " ".join(audio_review.signal_issues(samples, 1000, text, speed))
         self.assertIn("silent", check(np.zeros(500)))
         self.assertIn("clipping", check(np.ones(500)))
         self.assertIn("silence", check(np.r_[np.full(200, 0.1), np.zeros(1800), np.full(200, 0.1)]))
         self.assertIn("fast", check(np.full(500, 0.1), "One two three four five"))
         self.assertEqual(check(np.full(1500, 0.1)), "")
+        # Slow hypnotic phrasing (~32 wpm), single-word 0.25s clip, and 1.6s mid-line breath should not false-flag.
+        self.assertEqual(check(np.full(7500, 0.1), "Drift gently down now"), "")
+        self.assertEqual(check(np.full(250, 0.1), "Now."), "")
+        self.assertEqual(check(np.r_[np.full(200, 0.1), np.zeros(1600), np.full(200, 0.1)]), "")
+        # Extreme slowness (<25 wpm) and very truncated clips (<0.2s) still flag.
+        self.assertIn("slow", check(np.full(11000, 0.1), "Drift gently down now"))
+        self.assertIn("short", check(np.full(150, 0.1), "Now."))
 
     def test_cuda_failure_retries_on_cpu_and_keeps_transcript(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -718,3 +743,50 @@ class ReviewWorkflow(unittest.TestCase):
         ):
             self.assertEqual(self.client.post("/api/render", json={**opts, **bad}).status_code, 422)
             self.assertEqual(self.client.post("/api/builder/mix", json={**proj_body, **bad}).status_code, 422)
+
+    def test_flag_dismissal_persists_validates_and_carries_over_on_script_update(self):
+        source = self.initial()
+        rid = source["review"]["id"]
+        url = "/api/reviews/" + rid
+        take = self.run_job(url, action="retake", lines=[2])["review"]["lines"][0]
+
+        # Reject invalid line or take
+        self.assertEqual(self.client.put(url + "/dismiss", json={"line": 99, "take": "", "dismissed": True}).status_code, 400)
+        self.assertEqual(self.client.put(url + "/dismiss", json={"line": 1, "take": take["take"], "dismissed": True}).status_code, 400)
+
+        # Reject when another job is active
+        active = self.manager._acquire_job("render")
+        self.assertEqual(self.client.put(url + "/dismiss", json={"line": 1, "take": "", "dismissed": True}).status_code, 409)
+        self.manager._release_job(active)
+
+        # Dismiss Original on line 1 and Take 2 on line 2; confirm persistence across restart
+        resp1 = self.client.put(url + "/dismiss", json={"line": 1, "take": "", "dismissed": True})
+        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(resp1.json(), {"saved": True, "dismissed": {"1": [""]}})
+        resp2 = self.client.put(url + "/dismiss", json={"line": 2, "take": take["take"], "dismissed": True})
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(resp2.json(), {"saved": True, "dismissed": {"1": [""], "2": [take["take"]]}})
+
+        self.restart()
+        reopened = self.client.get(url).json()["review"]
+        self.assertEqual(reopened["dismissed"], {"1": [""], "2": [take["take"]]})
+
+        # Restoring a flag removes it cleanly
+        resp3 = self.client.put(url + "/dismiss", json={"line": 1, "take": "", "dismissed": False})
+        self.assertEqual(resp3.status_code, 200)
+        self.assertEqual(resp3.json(), {"saved": True, "dismissed": {"2": [take["take"]]}})
+
+        # Script update carries over dismissals for unchanged (non-retimed) lines and clears them for retimed lines
+        self.client.put(url + "/dismiss", json={"line": 3, "take": "", "dismissed": True}).raise_for_status()
+        # Insert a line before line 2 (shifting line 2 -> chunk 3) and keep speed on line 2, while retiming line 3 -> chunk 4
+        updated_script = "[voice ryan]\n[style: Gently.]\n[speed 0.9]\nClouds.\nAdded line.\n[pause 2]\nClouds.\n\n[speed 0.8]\nBlue sky."
+        updated = self.run_job(url + "/update", script=updated_script)
+        self.assertEqual(updated["review"]["dismissed"], {3: [take["take"]]})
+
+        # Older review files without a dismissed field still load cleanly
+        old_file = app.SAVED_REVIEWS_DIR / f"{rid}.json"
+        raw = json.loads(old_file.read_bytes())
+        raw.pop("dismissed", None)
+        old_file.write_text(json.dumps(raw), encoding="utf-8")
+        self.restart()
+        self.assertEqual(self.client.get(url).json()["review"]["dismissed"], {})

@@ -209,6 +209,7 @@ class AudioReview(BaseModel):
     takes: dict[int, list[ReviewTake]] = Field(default_factory=dict)
     selected: dict[int, str] = Field(default_factory=dict)
     exported: dict[int, str] = Field(default_factory=dict)
+    dismissed: dict[int, list[str]] = Field(default_factory=dict)
     warning: str | None = None
 
     @property
@@ -221,14 +222,23 @@ class AudioReview(BaseModel):
             raise ValueError("Invalid review filename.")
         if list(self.takes) != list(range(1, len(self.takes) + 1)):
             raise ValueError("Invalid line numbers.")
-        if not (self.selected.keys() | self.exported.keys()) <= self.takes.keys():
+        if not (self.selected.keys() | self.exported.keys() | self.dismissed.keys()) <= self.takes.keys():
             raise ValueError("Unknown line.")
+        cleaned_dismissed: dict[int, list[str]] = {}
         for i, rows in self.takes.items():
             if not rows or rows[0].take or any(row.chunk_index != i for row in rows):
                 raise ValueError("Invalid review line.")
+            valid_takes = {row.take for row in rows}
             for choice in (self.selected, self.exported):
-                if not any(row.take == choice.get(i, "") for row in rows):
+                if choice.get(i, "") not in valid_takes:
                     raise ValueError("Unknown take.")
+            if i in self.dismissed:
+                deduped = list(dict.fromkeys(self.dismissed[i]))
+                if any(take not in valid_takes for take in deduped):
+                    raise ValueError("Unknown take.")
+                if deduped:
+                    cleaned_dismissed[i] = deduped
+        self.dismissed = cleaned_dismissed
         return self
 
     def selected_rows(self, choices):
