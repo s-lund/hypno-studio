@@ -202,6 +202,9 @@ SAMPLING_PARAMS: dict[str, Any] = {
     "min_p": 0.05,
     "repeat_penalty": 1.08,
 }
+TEMPERATURE_MIN = 0.0
+TEMPERATURE_MAX = 2.0
+DEFAULT_TEMPERATURE = float(SAMPLING_PARAMS["temperature"])
 
 LOOP_WINDOW_WORDS = 60
 LOOP_MIN_DISTINCT = 8
@@ -1038,6 +1041,7 @@ def stream_section(
     max_tokens: int,
     enable_thinking: bool = False,
     echo_stream: bool = False,
+    temperature: float | None = None,
 ) -> tuple[str, int, float]:
     """
     Stream one section from llama-server with loop guard.
@@ -1045,6 +1049,9 @@ def stream_section(
     Raises ValueError on loop detection or empty output.
     """
     url = f"{base_url.rstrip('/')}/v1/chat/completions"
+    sampling = dict(SAMPLING_PARAMS)
+    if temperature is not None:
+        sampling["temperature"] = round(float(temperature), 2)
     payload: dict[str, Any] = {
         "model": "local",
         "messages": [
@@ -1053,7 +1060,7 @@ def stream_section(
         ],
         "stream": True,
         "max_tokens": max_tokens,
-        **SAMPLING_PARAMS,
+        **sampling,
     }
     if not enable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
@@ -1137,7 +1144,12 @@ def generate_script(
     length: str = "standard",
     no_intro_outro: bool = False,
     parts: list[SessionPart] | None = None,
+    temperature: float | None = None,
 ) -> Path:
+    if temperature is not None and (
+        not math.isfinite(temperature) or not (TEMPERATURE_MIN <= temperature <= TEMPERATURE_MAX)
+    ):
+        raise ValueError(f"Temperature must be between {TEMPERATURE_MIN:g} and {TEMPERATURE_MAX:g}.")
     parsed_brief = parse_brief(brief_path)
     effective_style = style or parsed_brief.style or "classic"
     prompt_path = resolve_prompt_path(style=effective_style, use_compact_prompt=use_compact_prompt)
@@ -1181,14 +1193,17 @@ def generate_script(
                 f"(target ~{section.target_words} words, attempt {attempt}/{MAX_RETRIES + 1})..."
             )
             try:
-                text, chunks, elapsed = stream_section(
-                    base_url=base_url,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    max_tokens=max_tokens,
-                    enable_thinking=enable_thinking,
-                    echo_stream=echo_stream,
-                )
+                stream_kwargs: dict[str, Any] = {
+                    "base_url": base_url,
+                    "system_prompt": system_prompt,
+                    "user_prompt": user_prompt,
+                    "max_tokens": max_tokens,
+                    "enable_thinking": enable_thinking,
+                    "echo_stream": echo_stream,
+                }
+                if temperature is not None:
+                    stream_kwargs["temperature"] = temperature
+                text, chunks, elapsed = stream_section(**stream_kwargs)
                 check_script_parts(text, [section_part(section.name)])
                 spoken_words = len(
                     [
@@ -1297,6 +1312,12 @@ def main() -> int:
         action="store_true",
         help="Echo generated text live to stdout while streaming",
     )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help=f"Model sampling temperature ({TEMPERATURE_MIN:g} to {TEMPERATURE_MAX:g}, default: {DEFAULT_TEMPERATURE:g})",
+    )
     args = parser.parse_args()
 
     if not args.brief.exists():
@@ -1328,6 +1349,7 @@ def main() -> int:
             echo_stream=args.stream_print,
             length=args.length,
             parts=parts,
+            temperature=args.temperature,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

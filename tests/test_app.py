@@ -333,7 +333,10 @@ class TestHelpers(unittest.TestCase):
 class TestAppAPI(unittest.TestCase):
     def setUp(self) -> None:
         self.mgr = app_mod.PipelineManager(llm_port=18080)
-        self.profile_path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "profile.json"
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.profile_path = tmp_dir / "profile.json"
+        self.settings_path = tmp_dir / "studio_settings.json"
+        self.enterContext(mock.patch.object(app_mod, "SETTINGS_PATH", self.settings_path))
         self.mgr.preferences = app_mod.prefs.PreferenceStore(self.profile_path)
         self.fastapi_app = app_mod.create_app(self.mgr)
         self.client = TestClient(self.fastapi_app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
@@ -438,6 +441,81 @@ class TestAppAPI(unittest.TestCase):
                     r_status = fresh_client.get("/api/status")
                 self.assertEqual(r_status.status_code, 200)
                 self.assertEqual(r_status.json()["default_voice"], "vivian")
+
+    def test_set_persist_and_reset_default_audio_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            settings_path = Path(td) / "studio_settings.json"
+            with mock.patch.object(app_mod, "SETTINGS_PATH", settings_path), \
+                 mock.patch.object(self.mgr, "get_vram", return_value=None), \
+                 mock.patch.object(self.mgr, "is_llm_running", return_value=False):
+                self.assertEqual(self.client.put("/api/voices/default", json={"voice": "vivian"}).status_code, 200)
+                initial = self.client.get("/api/status")
+                self.assertEqual(initial.status_code, 200)
+                self.assertIsNone(initial.json()["default_audio_layers"])
+
+                # Invalid payloads are rejected by Pydantic validation.
+                self.assertEqual(
+                    self.client.put("/api/audio-options/default", json={"binaural_beat_hz": 99}).status_code,
+                    422,
+                )
+                self.assertEqual(
+                    self.client.put("/api/audio-options/default", json={"pulse_shape": "square"}).status_code,
+                    422,
+                )
+
+                payload = {
+                    "bed": "none",
+                    "bed_db": -24,
+                    "binaural": True,
+                    "binaural_beat_hz": 1.5,
+                    "binaural_carrier_hz": 180,
+                    "binaural_db": -39,
+                    "pulse": True,
+                    "pulse_rate_hz": 2,
+                    "pulse_carrier_hz": 120,
+                    "pulse_depth": 0.9,
+                    "pulse_shape": "soft",
+                    "pulse_db": -35,
+                }
+                r_set = self.client.put("/api/audio-options/default", json=payload)
+                self.assertEqual(r_set.status_code, 200)
+                saved = r_set.json()["default_audio_layers"]
+                self.assertEqual(saved["binaural"], True)
+                self.assertEqual(saved["binaural_beat_hz"], 1.5)
+                self.assertEqual(saved["binaural_db"], -39.0)
+                self.assertEqual(saved["pulse"], True)
+                self.assertEqual(saved["pulse_rate_hz"], 2.0)
+                self.assertEqual(saved["pulse_carrier_hz"], 120.0)
+                self.assertEqual(saved["pulse_depth"], 0.9)
+                self.assertEqual(saved["pulse_shape"], "soft")
+                self.assertEqual(saved["pulse_db"], -35.0)
+
+                # Persists across a fresh app instance without disturbing default_voice.
+                fresh_client = TestClient(app_mod.create_app(app_mod.PipelineManager(llm_port=18080)))
+                with mock.patch.object(fresh_client.app.state.manager, "get_vram", return_value=None), \
+                     mock.patch.object(fresh_client.app.state.manager, "is_llm_running", return_value=False):
+                    r_status = fresh_client.get("/api/status")
+                self.assertEqual(r_status.status_code, 200)
+                self.assertEqual(r_status.json()["default_voice"], "vivian")
+                self.assertEqual(r_status.json()["default_audio_layers"], saved)
+
+                # Reset clears saved sound layer defaults while preserving default_voice.
+                r_reset = self.client.delete("/api/audio-options/default")
+                self.assertEqual(r_reset.status_code, 200)
+                self.assertIsNone(r_reset.json()["default_audio_layers"])
+                r_after = self.client.get("/api/status")
+                self.assertEqual(r_after.status_code, 200)
+                self.assertEqual(r_after.json()["default_voice"], "vivian")
+                self.assertIsNone(r_after.json()["default_audio_layers"])
+
+                # Corrupted entries in studio_settings.json fall back cleanly to None.
+                settings_path.write_text(
+                    json.dumps({"default_voice": "vivian", "default_audio_layers": {"pulse_shape": "invalid"}}),
+                    encoding="utf-8",
+                )
+                r_corrupt = self.client.get("/api/status")
+                self.assertEqual(r_corrupt.status_code, 200)
+                self.assertIsNone(r_corrupt.json()["default_audio_layers"])
 
     def test_voice_sample_cached_and_on_demand_generation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -887,7 +965,7 @@ class TestAppAPI(unittest.TestCase):
     def test_generate_freeform_streams_tokens_with_custom_system_prompt(self) -> None:
         captured_sys_prompts: list[str] = []
 
-        def fake_stream(base_url, system_prompt, user_prompt, max_tokens, cancel_event, on_token, enable_thinking=False):
+        def fake_stream(base_url, system_prompt, user_prompt, max_tokens, cancel_event, on_token, enable_thinking=False, temperature=None):
             captured_sys_prompts.append(system_prompt)
             chunks = ["# induction\n", "[style: Speak softly and slowly.]\n", "[speed 0.9]\n", "Take 1 calm breath.\n"]
             for ch in chunks:
@@ -1178,8 +1256,8 @@ class TestAppAPI(unittest.TestCase):
     def test_generate_short_and_long_chain_mode_routing(self) -> None:
         captured_calls: list[dict] = []
 
-        def fake_stream(base_url, system_prompt, user_prompt, max_tokens, cancel_event, on_token, enable_thinking=False):
-            captured_calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt, "max_tokens": max_tokens})
+        def fake_stream(base_url, system_prompt, user_prompt, max_tokens, cancel_event, on_token, enable_thinking=False, temperature=None):
+            captured_calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt, "max_tokens": max_tokens, "temperature": temperature})
             if "structured hypnosis session planner" in system_prompt:
                 plan = (
                     "# Session Brief: Chain Identity\n\n"
@@ -1485,6 +1563,130 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(sr, 24000)
         self.assertEqual(wav.shape, (48000, 2))
         self.assertGreater(float(abs(wav).max()), 0.02)
+
+    def test_temperature_payload_forwarding_in_studio_and_cli(self) -> None:
+        event = json.dumps({"choices": [{"delta": {"content": "Soft rain."}}]})
+        body = f"data: {event}\n\ndata: [DONE]\n\n".encode("utf-8")
+        captured: list[dict] = []
+
+        def fake_post(url, json, stream, timeout):
+            captured.append(json)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp.headers["Content-Type"] = "text/event-stream"
+            resp.raw = io.BytesIO(body)
+            return resp
+
+        with mock.patch.object(requests, "post", side_effect=fake_post):
+            app_mod.stream_chat_completion("http://test", "sys", "usr", 256, threading.Event(), lambda _: None)
+            self.assertEqual(captured[-1]["temperature"], 1.0)
+
+            app_mod.stream_chat_completion("http://test", "sys", "usr", 256, threading.Event(), lambda _: None, temperature=1.35)
+            self.assertEqual(captured[-1]["temperature"], 1.35)
+
+            gen_mod.stream_section("http://test", "sys", "usr", 256, temperature=0.45)
+            self.assertEqual(captured[-1]["temperature"], 0.45)
+
+    def test_set_persist_and_reset_default_temperatures(self) -> None:
+        with mock.patch.object(self.mgr, "get_vram", return_value=None), \
+             mock.patch.object(self.mgr, "is_llm_running", return_value=False):
+            # Initial built-in defaults
+            r_init = self.client.get("/api/status")
+            self.assertEqual(r_init.status_code, 200)
+            init_data = r_init.json()
+            self.assertEqual(init_data["default_temperatures"], {"develop": 1.0, "generate": 1.0})
+            self.assertEqual(init_data["saved_temperatures"], {"develop": None, "generate": None})
+            self.assertEqual(init_data["temperature_limits"]["min"], 0.0)
+            self.assertEqual(init_data["temperature_limits"]["max"], 2.0)
+
+            # Validation rejects out-of-range values and unknown targets
+            for bad in (
+                {"target": "develop", "temperature": -0.05},
+                {"target": "generate", "temperature": 2.05},
+                {"target": "other", "temperature": 1.1},
+            ):
+                self.assertEqual(self.client.put("/api/temperature/default", json=bad).status_code, 422, bad)
+
+            # Persist distinct defaults for develop and generate
+            r_dev = self.client.put("/api/temperature/default", json={"target": "develop", "temperature": 1.35})
+            self.assertEqual(r_dev.status_code, 200)
+            self.assertEqual(r_dev.json()["default_temperatures"], {"develop": 1.35, "generate": 1.0})
+            self.assertEqual(r_dev.json()["saved_temperatures"], {"develop": 1.35, "generate": None})
+
+            r_gen = self.client.put("/api/temperature/default", json={"target": "generate", "temperature": 1.15})
+            self.assertEqual(r_gen.status_code, 200)
+            self.assertEqual(r_gen.json()["default_temperatures"], {"develop": 1.35, "generate": 1.15})
+            self.assertEqual(r_gen.json()["saved_temperatures"], {"develop": 1.35, "generate": 1.15})
+
+            # Visible to a fresh app instance reading studio_settings.json
+            self.assertTrue(self.settings_path.is_file())
+            fresh_mgr = app_mod.PipelineManager(llm_port=18080)
+            fresh_client = TestClient(app_mod.create_app(fresh_mgr), base_url="http://127.0.0.1")
+            with mock.patch.object(fresh_mgr, "get_vram", return_value=None), \
+                 mock.patch.object(fresh_mgr, "is_llm_running", return_value=False):
+                r_fresh = fresh_client.get("/api/status")
+            self.assertEqual(r_fresh.status_code, 200)
+            self.assertEqual(r_fresh.json()["default_temperatures"], {"develop": 1.35, "generate": 1.15})
+            self.assertEqual(r_fresh.json()["saved_temperatures"], {"develop": 1.35, "generate": 1.15})
+
+            # Reset one target back to built-in 1.0 without affecting the other
+            r_del = self.client.delete("/api/temperature/default/develop")
+            self.assertEqual(r_del.status_code, 200)
+            self.assertEqual(r_del.json()["default_temperatures"], {"develop": 1.0, "generate": 1.15})
+            self.assertEqual(r_del.json()["saved_temperatures"], {"develop": None, "generate": 1.15})
+
+    def test_temperature_reaches_develop_generate_and_revise_with_default_fallback(self) -> None:
+        # Save distinct defaults for prompt developing vs script generation
+        self.client.put("/api/temperature/default", json={"target": "develop", "temperature": 1.3}).raise_for_status()
+        self.client.put("/api/temperature/default", json={"target": "generate", "temperature": 1.15}).raise_for_status()
+
+        base = dict(prompt="Rain on leaves", system_prompt="Format", llm="qwen4", profile="speed")
+
+        # Validation rejects invalid temperatures on writing endpoints
+        for url, payload in (
+            ("/api/prompts/develop", {**base, "temperature": 2.5}),
+            ("/api/generate", {**base, "temperature": -0.1}),
+            ("/api/scripts/revise", {**base, "script": "Calm.", "directions": "Softer", "temperature": 3.0}),
+        ):
+            self.assertEqual(self.client.post(url, json=payload).status_code, 422)
+
+        # 1) Omitting temperature falls back to persisted default per workflow
+        dev_res, dev_calls = self.writing_job("/api/prompts/develop", base, "Describe soft rain.")
+        self.assertEqual(dev_res["temperature"], 1.3)
+        self.assertEqual([c["temperature"] for c in dev_calls], [1.3])
+
+        gen_res, gen_calls = self.writing_job("/api/generate", base, "# main\nSoft rain.")
+        self.assertEqual(gen_res["temperature"], 1.15)
+        self.assertEqual([c["temperature"] for c in gen_calls], [1.15])
+
+        rev_res, rev_calls = self.writing_job(
+            "/api/scripts/revise",
+            {**base, "script": "# main\nOld line.", "directions": "Make it warmer."},
+            "# main\nWarm rain.",
+        )
+        self.assertEqual(rev_res["temperature"], 1.15)
+        self.assertEqual([c["temperature"] for c in rev_calls], [1.15])
+
+        # 2) Explicit temperature overrides persisted default across freeform, brief, and long multi-section runs
+        dev_override, dev_override_calls = self.writing_job(
+            "/api/prompts/develop", {**base, "temperature": 1.45}, "Describe vivid rain."
+        )
+        self.assertEqual(dev_override["temperature"], 1.45)
+        self.assertEqual([c["temperature"] for c in dev_override_calls], [1.45])
+
+        brief = "## Sections\n### First\nWaves.\n### Second\nSand."
+        brief_res, brief_calls = self.writing_job(
+            "/api/generate", {**base, "mode": "brief", "prompt": brief, "temperature": 0.75}, "Gentle waves."
+        )
+        self.assertEqual(brief_res["temperature"], 0.75)
+        self.assertEqual([c["temperature"] for c in brief_calls], [0.75, 0.75])
+
+        long_res, long_calls = self.writing_job(
+            "/api/generate", {**base, "length": "long", "temperature": 1.25}, "Gentle rain."
+        )
+        self.assertEqual(long_res["temperature"], 1.25)
+        self.assertGreater(len(long_calls), 1)
+        self.assertTrue(all(c["temperature"] == 1.25 for c in long_calls))
 
 
 if __name__ == "__main__":

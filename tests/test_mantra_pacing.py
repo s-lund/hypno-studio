@@ -505,7 +505,7 @@ class TestMantraAPI(unittest.TestCase):
             "[pause 5]\n"
         )
 
-        def fake_stream(base_url, system_prompt, user_prompt, max_tokens, cancel_event, on_token, enable_thinking=False):
+        def fake_stream(base_url, system_prompt, user_prompt, max_tokens, cancel_event, on_token, enable_thinking=False, temperature=None):
             on_token(draft)
             return draft, 1, 0.1
 

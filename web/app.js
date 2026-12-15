@@ -7,6 +7,7 @@
     llms: [],
     ttsModels: [],
     echoPresets: null,
+    defaultAudioLayers: null,
     lastVoices: {},
     loadingSample: false,
     playing: false,
@@ -149,9 +150,59 @@
     toast: document.getElementById("toast"),
   };
 
+  async function saveAudioLayerDefaults(payload) {
+    state.savingDefault = true;
+    studioLayers.setSavingDefault(true);
+    builder?.setSavingDefaultLayers(true);
+    updateControls();
+    try {
+      const data = await apiFetch("/api/audio-options/default", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      state.defaultAudioLayers = data.default_audio_layers ?? null;
+      studioLayers.setSavedDefault(state.defaultAudioLayers);
+      builder?.setDefaultLayers(state.defaultAudioLayers);
+      showToast("Sound layer settings saved as default.");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      state.savingDefault = false;
+      studioLayers.setSavingDefault(false);
+      builder?.setSavingDefaultLayers(false);
+      updateControls();
+    }
+  }
+
+  async function resetAudioLayerDefaults(source = "studio") {
+    const studioMatched = studioLayers.matchesSavedDefault();
+    state.savingDefault = true;
+    studioLayers.setSavingDefault(true);
+    builder?.setSavingDefaultLayers(true);
+    updateControls();
+    try {
+      await apiFetch("/api/audio-options/default", { method: "DELETE" });
+      state.defaultAudioLayers = null;
+      studioLayers.setSavedDefault(null);
+      if (source === "studio" || studioMatched) studioLayers.resetToFactory(false);
+      builder?.setDefaultLayers(null);
+      builder?.resetLayersToFactory(source === "builder");
+      showToast("Sound layer defaults reset.");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      state.savingDefault = false;
+      studioLayers.setSavingDefault(false);
+      builder?.setSavingDefaultLayers(false);
+      updateControls();
+    }
+  }
+
   const studioLayers = createAudioLayersController({
     root: els.studioLayersRoot,
     showToast,
+    onSaveDefault: saveAudioLayerDefaults,
+    onResetDefault: () => resetAudioLayerDefaults("studio"),
     onPlayStart() {
       speechReview.stop();
       stopSamplePlayback();
@@ -250,6 +301,182 @@
     if ([...expansion.options].some(o => o.value === saved)) expansion.value = saved;
   } catch { /* Optional preference */ }
   expansion.onchange = () => remember("expansion", expansion.value);
+
+  const temperatureControls = (() => {
+    const panelDom = {
+      develop: {
+        input: document.getElementById("develop-temperature"),
+        out: document.getElementById("develop-temperature-out"),
+        defaultBtn: document.getElementById("default-develop-temp"),
+        note: document.getElementById("develop-temp-note"),
+        restoreBtn: document.getElementById("restore-develop-temp"),
+        resetBtn: document.getElementById("reset-develop-temp"),
+      },
+      generate: {
+        input: document.getElementById("generate-temperature"),
+        out: document.getElementById("generate-temperature-out"),
+        defaultBtn: document.getElementById("default-generate-temp"),
+        note: document.getElementById("generate-temp-note"),
+        restoreBtn: document.getElementById("restore-generate-temp"),
+        resetBtn: document.getElementById("reset-generate-temp"),
+      },
+    };
+    const labels = { develop: "prompt", generate: "script" };
+    let builtinDefault = BUILTIN_DEFAULT_TEMPERATURE;
+    const values = { develop: builtinDefault, generate: builtinDefault };
+    const savedDefaults = { develop: null, generate: null };
+    let locked = false;
+    const listeners = [];
+
+    function getValue(target) {
+      return normalizeTemperature(values[target], builtinDefault);
+    }
+
+    function getState(target) {
+      return getTemperatureDefaultState(values[target], savedDefaults[target], builtinDefault);
+    }
+
+    function renderControl(target, dom, { disabled = false } = {}) {
+      if (!dom?.input) return;
+      const st = getState(target);
+      const label = formatTemperatureLabel(st.current);
+      const noun = labels[target] || "model";
+      dom.input.value = String(st.current);
+      dom.input.setAttribute("aria-valuetext", label);
+      if (dom.out) dom.out.textContent = label;
+      if (dom.defaultBtn) {
+        dom.defaultBtn.innerHTML = (st.matchesDefault ? ICONS.starFilled : ICONS.starOutline)
+          + (st.matchesDefault ? "Default" : "Set default");
+        dom.defaultBtn.setAttribute("aria-pressed", String(st.matchesDefault));
+        dom.defaultBtn.title = st.matchesDefault
+          ? (st.hasCustomDefault
+            ? `Saved as default ${noun} temperature`
+            : `Using built-in default ${noun} temperature (${builtinDefault.toFixed(2)})`)
+          : `Save ${st.current.toFixed(2)} as default ${noun} temperature`;
+      }
+      if (dom.note) dom.note.textContent = st.note;
+      if (dom.restoreBtn) {
+        dom.restoreBtn.classList.toggle("hidden", !st.showRestore);
+        dom.restoreBtn.title = `Return to default ${noun} temperature (${st.effectiveDefault.toFixed(2)})`;
+      }
+      if (dom.resetBtn) {
+        dom.resetBtn.classList.toggle("hidden", !st.showReset);
+        dom.resetBtn.title = `Clear saved default and return to built-in ${builtinDefault.toFixed(2)}`;
+      }
+      const isDisabled = Boolean(disabled || state.savingDefault);
+      dom.input.disabled = isDisabled;
+      if (dom.defaultBtn) dom.defaultBtn.disabled = isDisabled;
+      if (dom.restoreBtn) dom.restoreBtn.disabled = isDisabled;
+      if (dom.resetBtn) dom.resetBtn.disabled = isDisabled;
+    }
+
+    function syncAll() {
+      renderControl("develop", panelDom.develop, { disabled: locked });
+      renderControl("generate", panelDom.generate, { disabled: locked });
+      for (const fn of listeners) fn();
+    }
+
+    function setValue(target, raw) {
+      values[target] = normalizeTemperature(raw, builtinDefault);
+      syncAll();
+    }
+
+    function applyServerDefaults(defaultTemps, savedTemps, initDefaults = false, limits = null) {
+      if (limits && Number.isFinite(Number(limits.builtin_default))) {
+        builtinDefault = normalizeTemperature(limits.builtin_default);
+      }
+      for (const target of ["develop", "generate"]) {
+        if (savedTemps && Object.hasOwn(savedTemps, target)) {
+          savedDefaults[target] = savedTemps[target] == null
+            ? null
+            : normalizeTemperature(savedTemps[target], builtinDefault);
+        }
+        if (initDefaults) {
+          const initial = defaultTemps?.[target] ?? savedDefaults[target] ?? builtinDefault;
+          values[target] = normalizeTemperature(initial, builtinDefault);
+        }
+      }
+      syncAll();
+    }
+
+    async function saveDefault(target) {
+      const st = getState(target);
+      if (st.matchesDefault) return;
+      state.savingDefault = true;
+      updateControls();
+      try {
+        const data = await apiFetch("/api/temperature/default", {
+          method: "PUT",
+          body: JSON.stringify({ target, temperature: st.current }),
+        });
+        applyServerDefaults(data.default_temperatures, data.saved_temperatures, false);
+        showToast(`${formatTemperatureValue(data.temperature)} is now the default ${labels[target]} temperature.`);
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        state.savingDefault = false;
+        updateControls();
+      }
+    }
+
+    function restoreDefault(target) {
+      const st = getState(target);
+      values[target] = st.effectiveDefault;
+      syncAll();
+    }
+
+    async function resetDefault(target) {
+      const st = getState(target);
+      if (!st.hasCustomDefault) return;
+      state.savingDefault = true;
+      updateControls();
+      try {
+        const data = await apiFetch(`/api/temperature/default/${encodeURIComponent(target)}`, {
+          method: "DELETE",
+        });
+        values[target] = normalizeTemperature(data.temperature, builtinDefault);
+        applyServerDefaults(data.default_temperatures, data.saved_temperatures, false);
+        const cap = target === "develop" ? "Prompt" : "Script";
+        showToast(`${cap} temperature default reset to ${formatTemperatureValue(data.temperature)}.`);
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        state.savingDefault = false;
+        updateControls();
+      }
+    }
+
+    function setLocked(isLocked) {
+      locked = Boolean(isLocked);
+      syncAll();
+    }
+
+    function subscribe(fn) {
+      listeners.push(fn);
+    }
+
+    for (const target of ["develop", "generate"]) {
+      const dom = panelDom[target];
+      dom.input?.addEventListener("input", () => setValue(target, dom.input.value));
+      dom.defaultBtn?.addEventListener("click", () => saveDefault(target));
+      dom.restoreBtn?.addEventListener("click", () => restoreDefault(target));
+      dom.resetBtn?.addEventListener("click", () => resetDefault(target));
+    }
+
+    syncAll();
+
+    return {
+      getValue,
+      setValue,
+      applyServerDefaults,
+      saveDefault,
+      restoreDefault,
+      resetDefault,
+      renderControl,
+      setLocked,
+      subscribe,
+    };
+  })();
 
   function formatDuration(seconds) {
     const s = Math.max(0, Math.round(seconds || 0));
@@ -414,6 +641,7 @@
     els.optEcho.disabled = waiting || !state.echoPresets;
     els.echoControls.disabled = waiting || !state.echoPresets;
     studioLayers.setLocked(waiting);
+    temperatureControls.setLocked(waiting);
     for (const control of [els.profile, els.llm, els.tts, els.voice, els.exaggeration, els.cfg, els.importVoice]) {
       control.disabled = waiting;
     }
@@ -1014,8 +1242,15 @@
       if (initDefaults || !state.echoPresets) els.optEcho.checked = false;
       if (initDefaults && state.echoPresets) setEchoPreset("long");
       else updateEchoControls();
-      studioLayers.setPresets(status.binaural_presets, status.pulse_presets, initDefaults);
-      builder.setLayerPresets(status.binaural_presets, status.pulse_presets, initDefaults);
+      state.defaultAudioLayers = status.default_audio_layers ?? null;
+      studioLayers.setPresets(status.binaural_presets, status.pulse_presets, initDefaults, state.defaultAudioLayers);
+      builder.setLayerPresets(status.binaural_presets, status.pulse_presets, initDefaults, state.defaultAudioLayers);
+      temperatureControls.applyServerDefaults(
+        status.default_temperatures,
+        status.saved_temperatures,
+        initDefaults,
+        status.temperature_limits,
+      );
       populateModels(els.llm, state.llms, initDefaults);
       populateModels(els.tts, state.ttsModels, initDefaults);
       updateModels();
@@ -1708,7 +1943,9 @@
 
   function runWriting(develop, source, directions, handlers) {
     const {style, max_tokens, length, parts} = getCurrentPromptState();
+    const target = develop ? "develop" : "generate";
     const body = {llm: els.llm.value, profile: els.profile.value, style, max_tokens, length, parts,
+      temperature: temperatureControls.getValue(target),
       directions, ...preferences.request(), ...(source.script ? {script: source.script} : source.original)};
     if (develop) body.expansion = expansion.value;
     const url = develop ? "/api/prompts/develop" : source.script ? "/api/scripts/revise" : "/api/generate";
@@ -1741,7 +1978,7 @@
   }
 
   const openWriting = createWritingDialog({
-    preferences, expansion,
+    preferences, expansion, temperature: temperatureControls,
     run: runWriting,
     cancel: () => els.cancelJobBtn.click(),
     accept(develop, text, original, lint) {
@@ -2248,6 +2485,8 @@
   // --- Initial Boot ---
   const builder = createSessionBuilder({
     apiFetch, showToast, browseFolder,
+    onSaveDefaultLayers: saveAudioLayerDefaults,
+    onResetDefaultLayers: () => resetAudioLayerDefaults("builder"),
     editor() {
       return {
         script: els.scriptInput.value, ...mixSettings(), ...outputSettings(),

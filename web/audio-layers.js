@@ -136,25 +136,79 @@ function buildAudioPreviewPayload(mode, settings) {
   return null;
 }
 
+function factoryLayerSettings(
+  binauralPresets = DEFAULT_BINAURAL_PRESETS,
+  pulsePresets = DEFAULT_PULSE_PRESETS,
+) {
+  const bTheta = binauralPresets?.theta || DEFAULT_BINAURAL_PRESETS.theta;
+  const pTheta = pulsePresets?.theta || DEFAULT_PULSE_PRESETS.theta;
+  return {
+    bed: "none",
+    bed_db: -24,
+    binaural: false,
+    binaural_beat_hz: Number(bTheta.beat_hz),
+    binaural_carrier_hz: Number(bTheta.carrier_hz),
+    binaural_db: Number(bTheta.db),
+    pulse: false,
+    pulse_rate_hz: Number(pTheta.rate_hz),
+    pulse_carrier_hz: Number(pTheta.carrier_hz),
+    pulse_depth: Number(pTheta.depth),
+    pulse_shape: pTheta.shape,
+    pulse_db: Number(pTheta.db),
+  };
+}
+
 function normalizeLegacyLayerSettings(raw = {}) {
   const legacyBinaural = raw.bed === "binaural" && !raw.binaural;
   return {
     bed: raw.bed === "pink" ? "pink" : "none",
-    bed_db: raw.bed_db ?? -24,
+    bed_db: Number(raw.bed_db ?? -24),
     binaural: Boolean(raw.binaural || legacyBinaural),
-    binaural_beat_hz: legacyBinaural ? (raw.beat_hz ?? 6) : (raw.binaural_beat_hz ?? DEFAULT_BINAURAL_PRESETS.theta.beat_hz),
-    binaural_carrier_hz: legacyBinaural ? 180 : (raw.binaural_carrier_hz ?? DEFAULT_BINAURAL_PRESETS.theta.carrier_hz),
-    binaural_db: legacyBinaural ? (raw.bed_db ?? -24) : (raw.binaural_db ?? DEFAULT_BINAURAL_PRESETS.theta.db),
+    binaural_beat_hz: Number(legacyBinaural ? (raw.beat_hz ?? 6) : (raw.binaural_beat_hz ?? DEFAULT_BINAURAL_PRESETS.theta.beat_hz)),
+    binaural_carrier_hz: Number(legacyBinaural ? 180 : (raw.binaural_carrier_hz ?? DEFAULT_BINAURAL_PRESETS.theta.carrier_hz)),
+    binaural_db: Number(legacyBinaural ? (raw.bed_db ?? -24) : (raw.binaural_db ?? DEFAULT_BINAURAL_PRESETS.theta.db)),
     pulse: Boolean(raw.pulse),
-    pulse_rate_hz: raw.pulse_rate_hz ?? DEFAULT_PULSE_PRESETS.theta.rate_hz,
-    pulse_carrier_hz: raw.pulse_carrier_hz ?? DEFAULT_PULSE_PRESETS.theta.carrier_hz,
-    pulse_depth: raw.pulse_depth ?? DEFAULT_PULSE_PRESETS.theta.depth,
+    pulse_rate_hz: Number(raw.pulse_rate_hz ?? DEFAULT_PULSE_PRESETS.theta.rate_hz),
+    pulse_carrier_hz: Number(raw.pulse_carrier_hz ?? DEFAULT_PULSE_PRESETS.theta.carrier_hz),
+    pulse_depth: Number(raw.pulse_depth ?? DEFAULT_PULSE_PRESETS.theta.depth),
     pulse_shape: raw.pulse_shape ?? DEFAULT_PULSE_PRESETS.theta.shape,
-    pulse_db: raw.pulse_db ?? DEFAULT_PULSE_PRESETS.theta.db,
+    pulse_db: Number(raw.pulse_db ?? DEFAULT_PULSE_PRESETS.theta.db),
   };
 }
 
-function createAudioLayersController({ root, onChange, onPlayStart, showToast }) {
+function buildAudioDefaultsPayload(settings = {}) {
+  return normalizeLegacyLayerSettings(settings);
+}
+
+function layerSettingsEqual(a, b) {
+  if (!a || !b) return false;
+  const na = normalizeLegacyLayerSettings(a);
+  const nb = normalizeLegacyLayerSettings(b);
+  return Object.keys(na).every((key) => {
+    const va = na[key];
+    const vb = nb[key];
+    if (typeof va === "number" && typeof vb === "number") {
+      return Math.abs(va - vb) < 1e-6;
+    }
+    return va === vb;
+  });
+}
+
+function getDefaultBarState(settings, savedDefault) {
+  const hasCustomDefault = savedDefault !== null && savedDefault !== undefined;
+  const matchesSaved = hasCustomDefault && layerSettingsEqual(settings, savedDefault);
+  const visible = describeActiveLayers(settings).length > 0 || hasCustomDefault;
+  return {
+    visible,
+    hasCustomDefault,
+    matchesSaved,
+    showRestore: hasCustomDefault && !matchesSaved,
+    showReset: hasCustomDefault,
+    note: !hasCustomDefault || matchesSaved ? "Loads on restart" : "",
+  };
+}
+
+function createAudioLayersController({ root, onChange, onPlayStart, showToast, onSaveDefault, onResetDefault }) {
   const q = sel => root.querySelector(sel);
   const qa = sel => [...root.querySelectorAll(sel)];
 
@@ -190,6 +244,11 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
 
   const combinedBar = q('[data-layer="combined-bar"]');
   const combinedSummary = q('[data-layer="combined-summary"]');
+  const defaultBar = q('[data-layer="default-bar"]');
+  const setDefaultBtn = q('[data-layer="set-default"]');
+  const defaultNote = q('[data-layer="default-note"]');
+  const restoreDefaultBtn = q('[data-layer="restore-default"]');
+  const resetDefaultBtn = q('[data-layer="reset-default"]');
   const previewButtons = {
     pink: q('[data-preview-layer="pink"]'),
     binaural: q('[data-preview-layer="binaural"]'),
@@ -199,6 +258,8 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
 
   const PLAY_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.7a.75.75 0 0 1 1.13-.65l8.2 5.3a.75.75 0 0 1 0 1.3l-8.2 5.3A.75.75 0 0 1 4.2 13.3V2.7Z"/></svg>';
   const STOP_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/></svg>';
+  const STAR_FILLED_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.5l2.02 4.1 4.52.66-3.27 3.19.77 4.5L8 11.82l-4.04 2.13.77-4.5L1.46 6.26l4.52-.66L8 1.5Z"/></svg>';
+  const STAR_OUTLINE_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.9l1.86 3.77 4.16.6-3.01 2.94.71 4.14L8 11.4l-3.72 1.95.71-4.14-3.01-2.94 4.16-.6L8 1.9Z"/></svg>';
   const DEFAULT_LABELS = {
     pink: "Preview pink noise",
     binaural: "Preview binaural",
@@ -209,6 +270,8 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
   let binauralPresets = { ...DEFAULT_BINAURAL_PRESETS };
   let pulsePresets = { ...DEFAULT_PULSE_PRESETS };
   let pulseShape = DEFAULT_PULSE_PRESETS.theta.shape;
+  let savedDefault = null;
+  let savingDefault = false;
   let locked = false;
 
   const audio = new Audio();
@@ -330,7 +393,38 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
       combinedSummary.textContent = activeNames.join(" + ");
     }
 
+    updateDefaultBar(settings);
     updatePreviewButtons();
+  }
+
+  function updateDefaultBar(settings = getSettings()) {
+    if (!defaultBar || !setDefaultBtn) return;
+    const bar = getDefaultBarState(settings, savedDefault);
+    defaultBar.classList.toggle("hidden", !bar.visible);
+    if (savingDefault) {
+      setDefaultBtn.innerHTML = '<span class="spinner" aria-hidden="true"></span><span>Saving…</span>';
+    } else if (bar.matchesSaved) {
+      setDefaultBtn.innerHTML = `${STAR_FILLED_SVG}<span>Default</span>`;
+    } else {
+      setDefaultBtn.innerHTML = `${STAR_OUTLINE_SVG}<span>Set as default</span>`;
+    }
+    setDefaultBtn.setAttribute("aria-pressed", String(bar.matchesSaved));
+    setDefaultBtn.title = bar.matchesSaved
+      ? "Current background noise, binaural beats, and pulse settings are saved as your default"
+      : "Save current background noise, binaural beats, and pulse settings as your default";
+    setDefaultBtn.disabled = locked || savingDefault;
+    if (defaultNote) {
+      defaultNote.textContent = bar.note;
+      defaultNote.classList.toggle("hidden", !bar.note);
+    }
+    if (restoreDefaultBtn) {
+      restoreDefaultBtn.classList.toggle("hidden", !bar.showRestore);
+      restoreDefaultBtn.disabled = locked || savingDefault;
+    }
+    if (resetDefaultBtn) {
+      resetDefaultBtn.classList.toggle("hidden", !bar.showReset);
+      resetDefaultBtn.disabled = locked || savingDefault;
+    }
   }
 
   function stopPreview() {
@@ -414,7 +508,7 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
       stopPreview();
       return;
     }
-    if (activeMode === "combined" || activeMode === changedLayer) {
+    if (activeMode === "combined" || changedLayer === "all" || activeMode === changedLayer) {
       clearTimeout(refreshTimer);
       refreshTimer = setTimeout(() => {
         if (activeMode) startPreview(activeMode, { liveRefresh: true });
@@ -450,27 +544,7 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
     else syncUi();
   }
 
-  function setPresets(nextBinaural, nextPulse, resetDefaults = false) {
-    if (nextBinaural && Object.keys(nextBinaural).length) {
-      binauralPresets = nextBinaural;
-    }
-    if (nextPulse && Object.keys(nextPulse).length) {
-      pulsePresets = nextPulse;
-    }
-    if (resetDefaults) {
-      binauralToggle.checked = false;
-      pulseToggle.checked = false;
-      bedSelect.value = "none";
-      bedDbInput.value = "-24";
-      applyBinauralPreset("theta", false);
-      applyPulsePreset("theta", false);
-    } else {
-      syncUi();
-    }
-  }
-
-  function setSettings(raw) {
-    stopPreview();
+  function applyLayerValues(raw) {
     const norm = normalizeLegacyLayerSettings(raw);
     bedSelect.value = norm.bed;
     bedDbInput.value = String(norm.bed_db);
@@ -484,7 +558,55 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
     pulseDepthInput.value = String(Math.round(norm.pulse_depth * 100));
     pulseShape = norm.pulse_shape;
     pulseDbInput.value = String(norm.pulse_db);
+  }
+
+  function setSavedDefault(nextDefault) {
+    savedDefault = nextDefault ? buildAudioDefaultsPayload(nextDefault) : null;
     syncUi();
+  }
+
+  function setSavingDefault(isSaving) {
+    savingDefault = Boolean(isSaving);
+    updateDefaultBar();
+  }
+
+  function setPresets(nextBinaural, nextPulse, resetDefaults = false, nextSavedDefault = undefined) {
+    if (nextBinaural && Object.keys(nextBinaural).length) {
+      binauralPresets = nextBinaural;
+    }
+    if (nextPulse && Object.keys(nextPulse).length) {
+      pulsePresets = nextPulse;
+    }
+    if (nextSavedDefault !== undefined) {
+      savedDefault = nextSavedDefault ? buildAudioDefaultsPayload(nextSavedDefault) : null;
+    }
+    if (resetDefaults) {
+      applyLayerValues(savedDefault || factoryLayerSettings(binauralPresets, pulsePresets));
+      syncUi();
+    } else {
+      syncUi();
+    }
+  }
+
+  function setSettings(raw) {
+    stopPreview();
+    applyLayerValues(raw);
+    syncUi();
+  }
+
+  function resetToDefault() {
+    setSettings(savedDefault || factoryLayerSettings(binauralPresets, pulsePresets));
+  }
+
+  function resetToFactory(notify = false) {
+    stopPreview();
+    applyLayerValues(factoryLayerSettings(binauralPresets, pulsePresets));
+    if (notify) notifyChange("all");
+    else syncUi();
+  }
+
+  function matchesSavedDefault() {
+    return savedDefault !== null && layerSettingsEqual(getSettings(), savedDefault);
   }
 
   function setLocked(isLocked) {
@@ -496,6 +618,7 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
     binauralControls.disabled = locked;
     pulseToggle.disabled = locked;
     pulseControls.disabled = locked;
+    updateDefaultBar();
     updatePreviewButtons();
   }
 
@@ -536,6 +659,26 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
     });
   }
 
+  if (setDefaultBtn) {
+    setDefaultBtn.addEventListener("click", () => {
+      if (locked || savingDefault || matchesSavedDefault()) return;
+      onSaveDefault?.(buildAudioDefaultsPayload(getSettings()));
+    });
+  }
+  if (restoreDefaultBtn) {
+    restoreDefaultBtn.addEventListener("click", () => {
+      if (locked || savingDefault || !savedDefault) return;
+      applyLayerValues(savedDefault);
+      notifyChange("all");
+    });
+  }
+  if (resetDefaultBtn) {
+    resetDefaultBtn.addEventListener("click", () => {
+      if (locked || savingDefault || !savedDefault) return;
+      onResetDefault?.();
+    });
+  }
+
   audio.addEventListener("ended", () => {
     if (!audio.loop) stopPreview();
   });
@@ -548,6 +691,11 @@ function createAudioLayersController({ root, onChange, onPlayStart, showToast })
     getSettings,
     setSettings,
     setPresets,
+    setSavedDefault,
+    setSavingDefault,
+    resetToDefault,
+    resetToFactory,
+    matchesSavedDefault,
     setLocked,
     stop: stopPreview,
     audio,
@@ -565,6 +713,10 @@ if (typeof module !== "undefined" && module.exports) {
     matchesPreset,
     describeActiveLayers,
     buildAudioPreviewPayload,
+    factoryLayerSettings,
     normalizeLegacyLayerSettings,
+    buildAudioDefaultsPayload,
+    layerSettingsEqual,
+    getDefaultBarState,
   };
 }

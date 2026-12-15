@@ -1,5 +1,5 @@
 // Library entries point at fixed recordings. Projects own their row and mix settings.
-function createSessionBuilder({apiFetch, showToast, browseFolder, editor, reviewId, stopPlayback, run}) {
+function createSessionBuilder({apiFetch, showToast, browseFolder, editor, reviewId, stopPlayback, run, onSaveDefaultLayers, onResetDefaultLayers}) {
   const el = id => document.getElementById(id);
   const form = el("arrangement");
   const fields = form.elements;
@@ -52,6 +52,8 @@ function createSessionBuilder({apiFetch, showToast, browseFolder, editor, review
   const builderLayers = createAudioLayersController({
     root: el("builder-sound-layers"),
     showToast,
+    onSaveDefault: onSaveDefaultLayers,
+    onResetDefault: onResetDefaultLayers,
     onChange() {
       setDirty(true);
       totals();
@@ -118,7 +120,8 @@ function createSessionBuilder({apiFetch, showToast, browseFolder, editor, review
       if (control.type === "checkbox") control.checked = value;
       else control.value = value;
     }
-    builderLayers.setSettings(project || {});
+    if (project) builderLayers.setSettings(project);
+    else builderLayers.resetToDefault();
     if (!project) fields.output_dir.value = editor().output_dir;
     player.pause();
     el("session-result").classList.add("hidden");
@@ -436,6 +439,16 @@ function createSessionBuilder({apiFetch, showToast, browseFolder, editor, review
   return {
     lock,
     stopPreview: () => builderLayers.stop(),
-    setLayerPresets: (binaural, pulse, resetDefaults) => builderLayers.setPresets(binaural, pulse, resetDefaults),
+    setLayerPresets: (binaural, pulse, resetDefaults, savedDefault) =>
+      builderLayers.setPresets(binaural, pulse, resetDefaults, savedDefault),
+    setDefaultLayers(savedDefault) {
+      builderLayers.setSavedDefault(savedDefault);
+      if (!current && !dirty && !entries.length) builderLayers.resetToDefault();
+    },
+    setSavingDefaultLayers: (isSaving) => builderLayers.setSavingDefault(isSaving),
+    resetLayersToFactory: (notify) => {
+      if (notify) builderLayers.resetToFactory(true);
+      else if (!current && !dirty && !entries.length) builderLayers.resetToFactory(false);
+    },
   };
 }

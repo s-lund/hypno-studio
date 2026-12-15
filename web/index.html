@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20" />
+  <link rel="stylesheet" href="/static/styles.css?v=23" />
 </head>
 <body>
   <header class="topbar">
@@ -144,6 +144,21 @@
           <button class="text-btn" id="develop-options" disabled>Start with directions…</button>
           <button class="text-btn hidden" id="restore-prompt">Restore prompt</button>
         </div>
+        <div class="temp-control" id="develop-temp-control">
+          <div class="row temp-head">
+            <label for="develop-temperature">Prompt temperature</label>
+            <output id="develop-temperature-out" for="develop-temperature">1.00 · Balanced</output>
+          </div>
+          <input id="develop-temperature" type="range" min="0" max="2" step="0.05" value="1" title="Lower stays predictable; higher increases wording variety (built-in 1.00)" />
+          <div class="row temp-foot">
+            <button type="button" id="default-develop-temp" class="text-btn temp-default-btn" aria-pressed="true"></button>
+            <small class="temp-note grow" id="develop-temp-note"></small>
+            <div class="row temp-actions">
+              <button type="button" id="restore-develop-temp" class="text-btn temp-secondary hidden" title="Return to your default prompt temperature">Restore</button>
+              <button type="button" id="reset-develop-temp" class="text-btn temp-secondary hidden" title="Clear saved default and return to built-in 1.00">Reset</button>
+            </div>
+          </div>
+        </div>
         <button type="button" class="preferences-bar" id="preferences-open">
           <span class="preferences-bar-head">
             <span class="preferences-tag">My preferences</span>
@@ -169,6 +184,22 @@
           <p class="hint">Defines global voice persona, perspective rules, and TTS tag/pacing mechanics for this style. Edits apply to your next script; Save to file keeps a local override in <code>prompts/</code>.</p>
         </div>
       </details>
+
+      <div class="temp-control" id="generate-temp-control">
+        <div class="row temp-head">
+          <label for="generate-temperature">Script temperature</label>
+          <output id="generate-temperature-out" for="generate-temperature">1.00 · Balanced</output>
+        </div>
+        <input id="generate-temperature" type="range" min="0" max="2" step="0.05" value="1" title="Lower stays predictable; higher increases wording variety (built-in 1.00)" />
+        <div class="row temp-foot">
+          <button type="button" id="default-generate-temp" class="text-btn temp-default-btn" aria-pressed="true"></button>
+          <small class="temp-note grow" id="generate-temp-note"></small>
+          <div class="row temp-actions">
+            <button type="button" id="restore-generate-temp" class="text-btn temp-secondary hidden" title="Return to your default script temperature">Restore</button>
+            <button type="button" id="reset-generate-temp" class="text-btn temp-secondary hidden" title="Clear saved default and return to built-in 1.00">Reset</button>
+          </div>
+        </div>
+      </div>
 
       <button id="generate-btn" class="btn primary" disabled>
         <svg viewBox="0 0 24 24"><path d="m12 3 2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4L12 3ZM20 2v5m-2.5-2.5h5"/></svg>
@@ -350,6 +381,17 @@
           <div class="row">
             <button type="button" id="preview-layers" class="btn layer-preview-btn" data-preview-layer="combined">Preview combined mix</button>
             <small id="layers-preview-summary" class="grow" data-layer="combined-summary"></small>
+          </div>
+        </div>
+
+        <div id="layers-default-bar" class="layers-default-bar hidden" data-layer="default-bar">
+          <div class="row">
+            <button type="button" id="set-default-layers" class="text-btn layer-default-btn" data-layer="set-default" aria-pressed="false"></button>
+            <small class="layer-default-note grow" data-layer="default-note"></small>
+            <div class="row layer-default-actions">
+              <button type="button" id="restore-default-layers" class="text-btn layer-default-secondary hidden" data-layer="restore-default" title="Restore your saved default sound layer settings">Restore</button>
+              <button type="button" id="reset-default-layers" class="text-btn layer-default-secondary hidden" data-layer="reset-default" title="Clear saved default and restore built-in off settings">Reset</button>
+            </div>
           </div>
         </div>
 
@@ -571,6 +613,17 @@
               <small class="grow" data-layer="combined-summary"></small>
             </div>
           </div>
+
+          <div class="layers-default-bar hidden" data-layer="default-bar">
+            <div class="row">
+              <button type="button" class="text-btn layer-default-btn" data-layer="set-default" aria-pressed="false"></button>
+              <small class="layer-default-note grow" data-layer="default-note"></small>
+              <div class="row layer-default-actions">
+                <button type="button" class="text-btn layer-default-secondary hidden" data-layer="restore-default" title="Restore your saved default sound layer settings">Restore</button>
+                <button type="button" class="text-btn layer-default-secondary hidden" data-layer="reset-default" title="Clear saved default and restore built-in off settings">Reset</button>
+              </div>
+            </div>
+          </div>
         </div>
         <div class="field">
           <label for="session-folder">Save to</label>
@@ -696,6 +749,21 @@
       </div>
       <select class="compact" id="writing-expansion" aria-label="Freeform expansion"></select>
     </div>
+    <div class="temp-control writing-temp-control" id="writing-temp-control">
+      <div class="row temp-head">
+        <label for="writing-temperature" id="writing-temperature-label">Prompt temperature</label>
+        <output id="writing-temperature-out" for="writing-temperature">1.00 · Balanced</output>
+      </div>
+      <input id="writing-temperature" type="range" min="0" max="2" step="0.05" value="1" title="Lower stays predictable; higher increases wording variety (built-in 1.00)" />
+      <div class="row temp-foot">
+        <button type="button" id="writing-default-temp" class="text-btn temp-default-btn" aria-pressed="true"></button>
+        <small class="temp-note grow" id="writing-temp-note"></small>
+        <div class="row temp-actions">
+          <button type="button" id="writing-restore-temp" class="text-btn temp-secondary hidden" title="Return to your default temperature">Restore</button>
+          <button type="button" id="writing-reset-temp" class="text-btn temp-secondary hidden" title="Clear saved default and return to built-in 1.00">Reset</button>
+        </div>
+      </div>
+    </div>
     <div class="field">
       <label id="writing-label" for="writing-directions">What should change?</label>
       <textarea id="writing-directions" rows="2" autofocus></textarea>
@@ -734,7 +802,7 @@
           <option value="active">Active only</option>
           <option value="global">All sessions</option>
           <option value="tab">This tab only</option>
-          <option value="inactive">Paused or off</option>
+          <option value="inactive">Neutral, paused, or off</option>
         </select>
       </div>
       <div class="row preferences-summary-bar" id="preferences-summary-bar">
@@ -742,6 +810,12 @@
         <button type="button" class="text-btn hidden" id="preferences-resume-all">Resume all paused</button>
       </div>
       <div id="preferences-list"></div>
+      <div class="row preferences-footer" id="preferences-footer">
+        <small id="preferences-save-status" role="status" aria-live="polite"></small>
+        <span class="grow"></span>
+        <button type="button" class="btn" id="preferences-done">Done</button>
+        <button type="button" class="btn primary hidden" id="preferences-apply">Create new draft</button>
+      </div>
     </div>
     <form class="field hidden" id="preferences-form" autocomplete="off">
       <div class="pair">
@@ -765,6 +839,14 @@
           <option value="exact">Exact wording</option>
         </select>
       </label>
+      <div id="preferences-strength-field" class="field hidden">
+        <div class="row">
+          <label for="preferences-strength">Influence (0–10)</label>
+          <output id="preferences-strength-out" for="preferences-strength">5 / 10 · Moderate</output>
+        </div>
+        <input id="preferences-strength" type="range" min="0" max="10" step="1" value="5" />
+        <p class="hint">0 = neutral (ignored this round) · 1–9 = scaled below original prompt · 10 = same priority as original prompt.</p>
+      </div>
       <div class="row">
         <label for="preferences-text" id="preferences-label">Idea to avoid</label>
         <small id="preferences-chars" class="preferences-chars">0 / 400</small>
@@ -774,8 +856,8 @@
       <div class="row">
         <button type="button" class="text-btn" id="preferences-back">Cancel</button>
         <span class="grow"></span>
-        <button class="btn" type="submit" id="preferences-save">Save</button>
-        <button class="btn primary" type="submit" id="preferences-retry">Save &amp; try again</button>
+        <button class="btn hidden" type="submit" id="preferences-save-manage">Save &amp; view list</button>
+        <button class="btn primary" type="submit" id="preferences-save">Save</button>
       </div>
     </form>
     <p class="hint err" role="alert" id="preferences-error"></p>
@@ -817,13 +899,14 @@
     </form>
   </dialog>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/audio-layers.js?v=1"></script>
+  <script src="/static/audio-layers.js?v=2"></script>
   <script src="/static/review.js?v=12"></script>
-  <script src="/static/builder.js?v=2"></script>
-  <script src="/static/preferences.js?v=2"></script>
-  <script src="/static/writing.js?v=4"></script>
+  <script src="/static/builder.js?v=3"></script>
+  <script src="/static/preferences.js?v=3"></script>
+  <script src="/static/temperature.js?v=1"></script>
+  <script src="/static/writing.js?v=6"></script>
   <script src="/static/script-review.js?v=1"></script>
   <script src="/static/templates.js?v=2"></script>
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
 // Drafts stay separate from the editors (and any open audio review) until accepted.
-function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
+function createWritingDialog({ run, cancel, accept, preferences, expansion, temperature }) {
   const field = name => document.getElementById("writing-" + name);
   const dialog = field("dialog");
   const source = field("source");
@@ -9,6 +9,15 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
   const use = field("use");
   const start = field("start");
   const level = field("expansion");
+  const tempLabel = field("temperature-label");
+  const tempDom = {
+    input: field("temperature"),
+    out: field("temperature-out"),
+    defaultBtn: field("default-temp"),
+    note: field("temp-note"),
+    restoreBtn: field("restore-temp"),
+    resetBtn: field("reset-temp"),
+  };
   level.replaceChildren(...[...expansion.options].map(option => option.cloneNode(true)));
   level.onchange = () => {
     expansion.value = level.value;
@@ -85,6 +94,38 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
     use.disabled = !words;
   }
 
+  function currentTempTarget() {
+    return session?.develop ? "develop" : "generate";
+  }
+
+  function syncTemperature() {
+    if (!session || !temperature || !tempDom.input) return;
+    if (tempLabel) {
+      tempLabel.textContent = session.develop ? "Prompt temperature" : "Script temperature";
+    }
+    temperature.renderControl(currentTempTarget(), tempDom, { disabled: running });
+  }
+
+  tempDom.input?.addEventListener("input", () => {
+    if (!session || !temperature) return;
+    temperature.setValue(currentTempTarget(), tempDom.input.value);
+  });
+  tempDom.defaultBtn?.addEventListener("click", () => {
+    if (!session || !temperature) return;
+    temperature.saveDefault(currentTempTarget());
+  });
+  tempDom.restoreBtn?.addEventListener("click", () => {
+    if (!session || !temperature) return;
+    temperature.restoreDefault(currentTempTarget());
+  });
+  tempDom.resetBtn?.addEventListener("click", () => {
+    if (!session || !temperature) return;
+    temperature.resetDefault(currentTempTarget());
+  });
+  temperature?.subscribe?.(() => {
+    if (dialog.open) syncTemperature();
+  });
+
   function controls(busy) {
     running = busy;
     source.disabled = busy || !!result || session.sources.length === 1;
@@ -97,6 +138,7 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
     close.textContent = busy ? "Cancel" : result ? "Discard" : "Close";
     use.classList.toggle("hidden", busy || !result);
     draft.readOnly = busy || !result;
+    syncTemperature();
     checkDraft();
     updateCount();
   }

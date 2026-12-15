@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import queue
 import re
@@ -28,7 +29,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, ValidationError, model_validator
 
 import audio_layers
 import generate as gen_mod
@@ -84,6 +85,12 @@ SESSION_STYLES: list[dict[str, str]] = [
 SESSION_STYLE_IDS: set[str] = {s["id"] for s in SESSION_STYLES}
 
 _SETTINGS_LOCK = threading.RLock()
+AUDIO_LAYERS_SETTING = "default_audio_layers"
+TemperatureTarget = Literal["develop", "generate"]
+TEMPERATURE_SETTINGS: dict[TemperatureTarget, str] = {
+    "develop": "default_develop_temperature",
+    "generate": "default_generate_temperature",
+}
 
 
 def load_studio_settings() -> dict[str, Any]:
@@ -93,6 +100,13 @@ def load_studio_settings() -> dict[str, Any]:
             return data if isinstance(data, dict) else {}
         except (OSError, json.JSONDecodeError):
             return {}
+
+
+def _save_studio_settings(settings: dict[str, Any]) -> None:
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = SETTINGS_PATH.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(SETTINGS_PATH)
 
 
 def voice_setting(engine: catalog.TtsId) -> str:
@@ -117,11 +131,91 @@ def set_default_voice(voice_id: str, engine: catalog.TtsId = "qwen3") -> str:
     with _SETTINGS_LOCK:
         settings = load_studio_settings()
         settings[voice_setting(engine)] = normalized
-        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = SETTINGS_PATH.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-        tmp_path.replace(SETTINGS_PATH)
+        _save_studio_settings(settings)
     return normalized
+
+
+def get_default_audio_layers() -> dict[str, Any] | None:
+    raw = load_studio_settings().get(AUDIO_LAYERS_SETTING)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return AudioLayerSettings.model_validate(raw).model_dump()
+    except ValidationError:
+        return None
+
+
+def set_default_audio_layers(layer_settings: AudioLayerSettings) -> dict[str, Any]:
+    normalized = layer_settings.model_dump()
+    with _SETTINGS_LOCK:
+        settings = load_studio_settings()
+        settings[AUDIO_LAYERS_SETTING] = normalized
+        _save_studio_settings(settings)
+    return normalized
+
+
+def clear_default_audio_layers() -> None:
+    with _SETTINGS_LOCK:
+        settings = load_studio_settings()
+        if AUDIO_LAYERS_SETTING in settings:
+            del settings[AUDIO_LAYERS_SETTING]
+            _save_studio_settings(settings)
+
+
+def _normalize_temperature(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or not (gen_mod.TEMPERATURE_MIN <= val <= gen_mod.TEMPERATURE_MAX):
+        return None
+    return round(val, 2)
+
+
+def get_saved_temperature(target: TemperatureTarget) -> float | None:
+    return _normalize_temperature(load_studio_settings().get(TEMPERATURE_SETTINGS[target]))
+
+
+def get_saved_temperatures() -> dict[str, float | None]:
+    return {
+        "develop": get_saved_temperature("develop"),
+        "generate": get_saved_temperature("generate"),
+    }
+
+
+def get_default_temperature(target: TemperatureTarget) -> float:
+    saved = get_saved_temperature(target)
+    return saved if saved is not None else gen_mod.DEFAULT_TEMPERATURE
+
+
+def get_default_temperatures() -> dict[str, float]:
+    return {
+        "develop": get_default_temperature("develop"),
+        "generate": get_default_temperature("generate"),
+    }
+
+
+def set_default_temperature(target: TemperatureTarget, temperature: float) -> dict[str, float]:
+    norm = _normalize_temperature(temperature)
+    if norm is None:
+        raise HTTPException(
+            400,
+            f"Temperature must be between {gen_mod.TEMPERATURE_MIN:g} and {gen_mod.TEMPERATURE_MAX:g}.",
+        )
+    with _SETTINGS_LOCK:
+        settings = load_studio_settings()
+        settings[TEMPERATURE_SETTINGS[target]] = norm
+        _save_studio_settings(settings)
+    return get_default_temperatures()
+
+
+def clear_default_temperature(target: TemperatureTarget) -> dict[str, float]:
+    key = TEMPERATURE_SETTINGS[target]
+    with _SETTINGS_LOCK:
+        settings = load_studio_settings()
+        if key in settings:
+            del settings[key]
+            _save_studio_settings(settings)
+    return get_default_temperatures()
 
 
 def voice_sample_path(voice_id: str, engine: catalog.TtsId = "qwen3",
@@ -519,9 +613,13 @@ def stream_chat_completion(
     on_token: Any,
     enable_thinking: bool = False,
     response_schema: dict[str, Any] | None = None,
+    temperature: float | None = None,
 ) -> tuple[str, int, float]:
     """Stream one completion from llama-server with loop guard and cancellation."""
     url = f"{base_url.rstrip('/')}/v1/chat/completions"
+    sampling = dict(gen_mod.SAMPLING_PARAMS)
+    if temperature is not None:
+        sampling["temperature"] = round(float(temperature), 2)
     payload: dict[str, Any] = {
         "model": "local",
         "messages": [
@@ -529,7 +627,7 @@ def stream_chat_completion(
             {"role": "user", "content": user_prompt},
         ],
         "stream": True,
-        **gen_mod.SAMPLING_PARAMS,
+        **sampling,
     }
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
@@ -900,26 +998,28 @@ class PipelineManager:
                     req.prompt, req.directions, req.style, length_key, req.no_intro_outro, structured,
                     parts=req.parts, expansion=req.expansion,
                 )
+                temp = round(req.temperature, 2) if req.temperature is not None else get_default_temperature("develop")
                 job.stage = "Developing prompt…"
-                job.emit("status", {"stage": job.stage})
+                job.emit("status", {"stage": job.stage, "log": f"Developing prompt (temperature {temp:.2f})..."})
                 dev_max_tokens = 2048 if structured else (None if req.expansion == "unlimited" else 1024)
-                draft = self._stream_draft(job, req.personalize(system), user, dev_max_tokens)
+                draft = self._stream_draft(job, req.personalize(system), user, dev_max_tokens, temperature=temp)
                 if structured and try_parse_structured_brief(draft) is None:
                     raise ValueError("The model returned an invalid Markdown brief. Try again or choose Freeform.")
                 job.stage = "Prompt ready"
                 job.progress = 1.0
-                job.finish("done", result={"prompt": draft, "llm": req.llm, "structured": structured})
+                job.finish("done", result={"prompt": draft, "llm": req.llm, "structured": structured, "temperature": temp})
                 return
 
+            temp = round(req.temperature, 2) if req.temperature is not None else get_default_temperature("generate")
             if isinstance(req, ReviseScriptRequest):
                 job.stage = "Revising script…"
-                job.emit("status", {"stage": job.stage})
+                job.emit("status", {"stage": job.stage, "log": f"Revising script (temperature {temp:.2f})..."})
                 user = gen_mod.build_revision_prompt(req.script, req.directions, req.no_intro_outro, req.parts, req.style)
                 # A loaded script can be much longer than the current session preset.
-                raw_script = self._stream_draft(job, req.personalize(req.system_prompt), user, 8192)
+                raw_script = self._stream_draft(job, req.personalize(req.system_prompt), user, 8192, temperature=temp)
                 mode_used = "revision"
             else:
-                raw_script, mode_used = self._generate_from_prompt(job, req, length_key)
+                raw_script, mode_used = self._generate_from_prompt(job, req, length_key, temperature=temp)
 
             final_script = raw_script.strip() + "\n"
             lint_info: dict[str, Any] = {"fixes": [], "warnings": [], "errors": [], "applied": False}
@@ -947,6 +1047,7 @@ class PipelineManager:
                     "script": final_script,
                     "mode_used": mode_used,
                     "length_used": length_key,
+                    "temperature": temp,
                     "parts": req.parts,
                     "no_intro_outro": req.no_intro_outro,
                     "lint": lint_info,
@@ -976,36 +1077,44 @@ class PipelineManager:
             raise InterruptedError("Writing review cancelled.")
         return script_review.read_result(text, req.script, target)
 
-    def _generate_from_prompt(self, job: JobState, req: GenerateRequest, length_key: str) -> tuple[str, str]:
+    def _generate_from_prompt(
+        self,
+        job: JobState,
+        req: GenerateRequest,
+        length_key: str,
+        temperature: float | None = None,
+    ) -> tuple[str, str]:
         brief = None if req.mode == "freeform" else try_parse_structured_brief(req.prompt)
         if brief is not None:
             # Older API calls without a part selection keep the supplied brief as written.
             selected = req.parts if "parts" in req.model_fields_set else None
             scaled = gen_mod.apply_brief_options(brief, length_key=length_key, parts=selected)
-            return self._generate_from_brief(job, req, scaled), "brief"
+            return self._generate_from_brief(job, req, scaled, temperature=temperature), "brief"
         if req.mode == "brief":
             raise ValueError(
                 "Brief mode requires '## Sections' with '### <section>' headings (or multiple '## ' sections). "
                 "Switch to Auto or Freeform mode for plain prompts."
             )
         if length_key in gen_mod.MULTI_SECTION_LENGTHS:
-            return self._generate_long_freeform(job, req, length_key=length_key), "freeform"
-        return self._generate_freeform(job, req, length_key=length_key), "freeform"
+            return self._generate_long_freeform(job, req, length_key=length_key, temperature=temperature), "freeform"
+        return self._generate_freeform(job, req, length_key=length_key, temperature=temperature), "freeform"
 
     def _generate_freeform(
         self,
         job: JobState,
         req: GenerateRequest,
         length_key: str = "standard",
+        temperature: float | None = None,
     ) -> str:
         _, preset = gen_mod.resolve_length_preset(length=length_key)
         job.stage = f"Generating {preset['label'].lower()} script..."
         job.progress = None
+        temp_note = f", temp {temperature:.2f}" if temperature is not None else ""
         job.emit(
             "status",
             {
                 "stage": job.stage,
-                "log": f"Streaming response from {catalog.LLMS[req.llm]} ({preset['label'].lower()} freeform, {' + '.join(req.parts)}, target ~{preset['target_words']} words)...",
+                "log": f"Streaming response from {catalog.LLMS[req.llm]} ({preset['label'].lower()} freeform, {' + '.join(req.parts)}, target ~{preset['target_words']} words{temp_note})...",
             },
         )
 
@@ -1018,10 +1127,12 @@ class PipelineManager:
         return self._stream_draft(
             job, req.personalize(req.system_prompt), gen_mod.with_directions(user_prompt, req.directions), req.max_tokens,
             expected_parts=req.parts if "parts" in req.model_fields_set else None,
+            temperature=temperature,
         )
 
     def _stream_draft(self, job: JobState, system: str, user: str, max_tokens: int | None,
-                      expected_parts: list[gen_mod.SessionPart] | None = None) -> str:
+                      expected_parts: list[gen_mod.SessionPart] | None = None,
+                      temperature: float | None = None) -> str:
         last_err: Exception | None = None
 
         for attempt in range(1, gen_mod.MAX_RETRIES + 2):
@@ -1042,6 +1153,7 @@ class PipelineManager:
                     max_tokens=max_tokens,
                     cancel_event=job.cancel_event,
                     on_token=lambda tok: job.emit("token", {"text": tok}),
+                    temperature=temperature,
                 )
                 if job.cancel_event.is_set():
                     raise InterruptedError("Generation cancelled by user.")
@@ -1067,7 +1179,13 @@ class PipelineManager:
 
         raise RuntimeError(f"Generation failed after {gen_mod.MAX_RETRIES + 1} attempts: {last_err}")
 
-    def _generate_long_freeform(self, job: JobState, req: GenerateRequest, length_key: str = "long") -> str:
+    def _generate_long_freeform(
+        self,
+        job: JobState,
+        req: GenerateRequest,
+        length_key: str = "long",
+        temperature: float | None = None,
+    ) -> str:
         """Expand a freeform prompt into a multi-section plan (~1150 long / ~2900 extended words) and stream section-by-section."""
         key, preset = gen_mod.resolve_length_preset(length=length_key)
         label = preset["label"].lower()
@@ -1075,12 +1193,13 @@ class PipelineManager:
         min_sections = 6 if key == "extended" else 3
         job.stage = f"Planning {label} session structure..."
         job.progress = 0.03
+        temp_note = f", temp {temperature:.2f}" if temperature is not None else ""
         job.emit(
             "status",
             {
                 "stage": job.stage,
                 "progress": job.progress,
-                "log": f"Expanding prompt into a multi-section {label}-session plan ({req.style}, {' + '.join(req.parts)})...",
+                "log": f"Expanding prompt into a multi-section {label}-session plan ({req.style}, {' + '.join(req.parts)}{temp_note})...",
             },
         )
 
@@ -1099,6 +1218,7 @@ class PipelineManager:
                 max_tokens=planner_tokens,
                 cancel_event=job.cancel_event,
                 on_token=lambda _tok: None,
+                temperature=temperature,
             )
             parsed = try_parse_structured_brief(outline_text)
             if parsed is not None and len(parsed.sections) >= min_sections:
@@ -1139,21 +1259,23 @@ class PipelineManager:
                 length_key=key,
             )
 
-        return self._generate_from_brief(job, req, planned_brief)
+        return self._generate_from_brief(job, req, planned_brief, temperature=temperature)
 
     def _generate_from_brief(
         self,
         job: JobState,
         req: GenerateRequest,
         brief: gen_mod.SessionBrief,
+        temperature: float | None = None,
     ) -> str:
         total = len(brief.sections)
         generated: list[tuple[str, str]] = []
+        temp_note = f", temp {temperature:.2f}" if temperature is not None else ""
         job.emit(
             "status",
             {
                 "stage": f"Generating {total} sections",
-                "log": f"Generating '{brief.title}' section-by-section ({total} sections)...",
+                "log": f"Generating '{brief.title}' section-by-section ({total} sections{temp_note})...",
             },
         )
 
@@ -1207,6 +1329,7 @@ class PipelineManager:
                         max_tokens=max_tokens,
                         cancel_event=job.cancel_event,
                         on_token=lambda tok: job.emit("token", {"text": tok}),
+                        temperature=temperature,
                     )
                     gen_mod.check_script_parts(text, [gen_mod.section_part(section.name)])
                     tps = chunks / elapsed if elapsed > 0 else 0.0
@@ -1817,6 +1940,12 @@ class WritingRequest(PartSelection):
     style: Literal["classic", "mantra", "identity"] = "classic"
     max_tokens: int = Field(default=3072, ge=256, le=16384)
     length: gen_mod.LengthKey | None = None
+    temperature: float | None = Field(
+        default=None,
+        ge=gen_mod.TEMPERATURE_MIN,
+        le=gen_mod.TEMPERATURE_MAX,
+        allow_inf_nan=False,
+    )
     session_rules: list[prefs.Rule] = Field(default_factory=list, exclude=True, repr=False)
     paused_rules: set[uuid.UUID] = Field(default_factory=set, exclude=True, repr=False)
     _global_rules: list[prefs.Rule] = PrivateAttr(default_factory=list)
@@ -1904,6 +2033,16 @@ class SetDefaultVoiceRequest(BaseModel):
     voice: str = Field(..., min_length=1)
 
 
+class SetDefaultTemperatureRequest(BaseModel):
+    target: TemperatureTarget
+    temperature: float = Field(
+        ...,
+        ge=gen_mod.TEMPERATURE_MIN,
+        le=gen_mod.TEMPERATURE_MAX,
+        allow_inf_nan=False,
+    )
+
+
 class ScriptUpdate(BaseModel):
     script: str = Field(min_length=1)
     auto_lint: bool = False
@@ -1921,7 +2060,7 @@ class PreviewRequest(RenderRequest):
     last_line: int = Field(ge=1)
 
 
-class AudioOptionsPreviewRequest(BaseModel):
+class AudioLayerSettings(BaseModel):
     bed: Literal["none", "pink"] = "none"
     bed_db: float = Field(default=-24.0, ge=-45.0, le=-6.0, allow_inf_nan=False)
     binaural: bool = False
@@ -1934,6 +2073,9 @@ class AudioOptionsPreviewRequest(BaseModel):
     pulse_depth: float = Field(default=audio_layers.PULSE_DEFAULT.depth, ge=0.2, le=1.0, allow_inf_nan=False)
     pulse_shape: audio_layers.PulseShape = audio_layers.PULSE_DEFAULT.shape
     pulse_db: float = Field(default=audio_layers.PULSE_DEFAULT.db, ge=-45.0, le=-6.0, allow_inf_nan=False)
+
+
+class AudioOptionsPreviewRequest(AudioLayerSettings):
     duration_s: float = Field(default=8.0, ge=2.0, le=15.0, allow_inf_nan=False)
     loop: bool = True
 
@@ -2031,6 +2173,15 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "binaural_presets": {k: v._asdict() for k, v in audio_layers.BINAURAL_PRESETS.items()},
             "pulse_presets": {k: v._asdict() for k, v in audio_layers.PULSE_PRESETS.items()},
             "pulse_shapes": list(audio_layers.PULSE_SHAPES),
+            "default_audio_layers": get_default_audio_layers(),
+            "default_temperatures": get_default_temperatures(),
+            "saved_temperatures": get_saved_temperatures(),
+            "temperature_limits": {
+                "min": gen_mod.TEMPERATURE_MIN,
+                "max": gen_mod.TEMPERATURE_MAX,
+                "step": 0.05,
+                "builtin_default": gen_mod.DEFAULT_TEMPERATURE,
+            },
             **options,
             "loaded_llm": session_mod.identify_llm(mgr.llm_base_url) if running else None,
             "llm_managed": mgr.owns_llm(),
@@ -2070,6 +2221,26 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         default_voice = set_default_voice(req.voice, req.tts)
         voices = build_voices_payload(req.tts)
         return {"default_voice": default_voice, "voices": voices, "female_voices": legacy_voices(voices)}
+
+    @application.put("/api/temperature/default")
+    def api_set_default_temperature(req: SetDefaultTemperatureRequest) -> dict[str, Any]:
+        defaults = set_default_temperature(req.target, req.temperature)
+        return {
+            "target": req.target,
+            "temperature": defaults[req.target],
+            "default_temperatures": defaults,
+            "saved_temperatures": get_saved_temperatures(),
+        }
+
+    @application.delete("/api/temperature/default/{target}")
+    def api_reset_default_temperature(target: TemperatureTarget) -> dict[str, Any]:
+        defaults = clear_default_temperature(target)
+        return {
+            "target": target,
+            "temperature": defaults[target],
+            "default_temperatures": defaults,
+            "saved_temperatures": get_saved_temperatures(),
+        }
 
     @application.post("/api/voices/reference")
     def api_upload_reference(file: UploadFile, tts: Literal["chatterbox", "turbo"] = "chatterbox") -> dict[str, Any]:
@@ -2432,6 +2603,15 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         if not preview or preview[0] != token:
             raise HTTPException(404, "Preview expired. Preview the selection again.")
         return Response(preview[1], media_type="audio/mpeg")
+
+    @application.put("/api/audio-options/default")
+    def api_set_default_audio_layers(req: AudioLayerSettings) -> dict[str, Any]:
+        return {"default_audio_layers": set_default_audio_layers(req)}
+
+    @application.delete("/api/audio-options/default")
+    def api_reset_default_audio_layers() -> dict[str, Any]:
+        clear_default_audio_layers()
+        return {"default_audio_layers": None}
 
     @application.post("/api/audio-options/preview")
     def api_audio_options_preview(req: AudioOptionsPreviewRequest) -> Response:
