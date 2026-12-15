@@ -266,6 +266,12 @@ def main() -> int:
         default=None,
         help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements). Defaults to the brief's Session style header, or classic.",
     )
+    parser.add_argument(
+        "--length",
+        choices=list(generate.LENGTH_PRESETS),
+        default="standard",
+        help="Scale target length: short, standard, long, or extended (default: standard)",
+    )
     parser.add_argument("--parts", nargs="+", choices=generate.SESSION_PARTS,
                         help="Select one or more session parts in playback order")
     parser.add_argument("--compact", action="store_true", help="Use compact system prompt")
@@ -380,6 +386,8 @@ def main() -> int:
                 "--style",
                 effective_style,
             ]
+            if args.length != "standard":
+                gen_cmd.extend(["--length", args.length])
             if args.parts:
                 gen_cmd.extend(["--parts", *args.parts])
             if args.compact:

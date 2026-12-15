@@ -675,7 +675,8 @@
   function maxTokensToLength(maxTokens) {
     if (maxTokens <= 2048) return "short";
     if (maxTokens <= 3840) return "standard";
-    return "long";
+    if (maxTokens <= 7168) return "long";
+    return "extended";
   }
 
   function selectedParts() {
@@ -1482,7 +1483,7 @@
         if (data.max_tokens && [...els.maxTokens.options].some((o) => o.value === String(data.max_tokens))) {
           els.maxTokens.value = String(data.max_tokens);
         } else if (data.length) {
-          const lengthMap = { short: "1536", standard: "3072", long: "5120" };
+          const lengthMap = { short: "1536", standard: "3072", long: "5120", extended: "12288" };
           if (lengthMap[data.length]) els.maxTokens.value = lengthMap[data.length];
         }
         for (const box of els.parts) box.checked = data.parts.includes(box.value);

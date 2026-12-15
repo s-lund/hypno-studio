@@ -53,13 +53,16 @@ class TestHelpers(unittest.TestCase):
                             self.assertEqual("Omit induction" in prompt, "induction" not in parts)
                             self.assertEqual("Omit the main" in prompt, "main" not in parts)
                             self.assertEqual("Omit the awakener" in prompt, "awakener" not in parts)
-                        _, plan = gen_mod.build_long_outline_prompts("Rain", **args)
-                        fallback = gen_mod.build_fallback_long_brief("Rain", **args)
-                        roles = [gen_mod.section_part(s.name) for s in fallback.sections]
-                        self.assertEqual(list(dict.fromkeys(roles)), parts)
-                        self.assertAlmostEqual(sum(s.target_words for s in fallback.sections), 1150, delta=3)
-                        for section in fallback.sections:
-                            self.assertIn(f"### {section.name} (", plan)
+                        for multi_key, expected_total in (("long", 1150), ("extended", 2900)):
+                            _, plan = gen_mod.build_long_outline_prompts("Rain", length_key=multi_key, **args)
+                            fallback = gen_mod.build_fallback_long_brief("Rain", length_key=multi_key, **args)
+                            roles = [gen_mod.section_part(s.name) for s in fallback.sections]
+                            self.assertEqual(list(dict.fromkeys(roles)), parts)
+                            self.assertAlmostEqual(sum(s.target_words for s in fallback.sections), expected_total, delta=5)
+                            for section in fallback.sections:
+                                self.assertIn(f"### {section.name} (", plan)
+                                if multi_key == "extended":
+                                    self.assertLessEqual(section.target_words, 400)
                         name = gen_mod.default_script_name(Path("rain.md"), **args)
                         self.assertEqual(name, f"rain_{style}_{'-'.join(parts)}.txt")
 
@@ -149,7 +152,10 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(gen_mod.resolve_length_preset(max_tokens=1536)[0], "short")
         self.assertEqual(gen_mod.resolve_length_preset(max_tokens=3072)[0], "standard")
         self.assertEqual(gen_mod.resolve_length_preset(max_tokens=5120)[0], "long")
+        self.assertEqual(gen_mod.resolve_length_preset(max_tokens=6144)[0], "long")
+        self.assertEqual(gen_mod.resolve_length_preset(max_tokens=12288)[0], "extended")
         self.assertEqual(gen_mod.resolve_length_preset(length="long", max_tokens=1536)[0], "long")
+        self.assertEqual(gen_mod.resolve_length_preset(length="extended", max_tokens=1536)[0], "extended")
 
         short_prompt = gen_mod.build_freeform_user_prompt(
             "Make me calm.", style="identity", length_key="short", no_intro_outro=True
@@ -174,6 +180,14 @@ class TestHelpers(unittest.TestCase):
         long_brief = gen_mod.apply_brief_options(brief, length_key="long", no_intro_outro=False)
         self.assertGreater(sum(s.target_words for s in long_brief.sections), base_total * 1.5)
 
+        ext_brief = gen_mod.apply_brief_options(brief, length_key="extended", no_intro_outro=False)
+        self.assertEqual(sum(s.target_words for s in ext_brief.sections), base_total * 5)
+        self.assertGreater(len(ext_brief.sections), len(brief.sections))
+        for sec in ext_brief.sections:
+            self.assertLessEqual(sec.target_words, gen_mod.MAX_SCALED_SECTION_WORDS)
+        ext_roles = [gen_mod.section_part(s.name) for s in ext_brief.sections]
+        self.assertEqual(list(dict.fromkeys(ext_roles)), ["induction", "main", "awakener"])
+
         chained_brief = gen_mod.apply_brief_options(brief, length_key="standard", no_intro_outro=True)
         chained_names = [s.name.lower() for s in chained_brief.sections]
         self.assertNotIn("induction", chained_names)
@@ -189,6 +203,24 @@ class TestHelpers(unittest.TestCase):
             self.assertEqual(len(fb_chain.sections), 4)
             self.assertGreaterEqual(sum(s.target_words for s in fb_chain.sections), 1000)
             for sec in fb_chain.sections:
+                self.assertFalse(gen_mod.is_intro_or_outro_section(sec.name))
+
+            fb_ext = gen_mod.build_fallback_long_brief(
+                "Quiet my mind.", style=style, no_intro_outro=False, length_key="extended"
+            )
+            self.assertEqual(len(fb_ext.sections), 10)
+            self.assertAlmostEqual(sum(s.target_words for s in fb_ext.sections), 2900, delta=5)
+            for sec in fb_ext.sections:
+                self.assertNotIn("[pause", sec.instructions)
+                self.assertNotIn("[speed", sec.instructions)
+                self.assertNotIn("[style:", sec.instructions)
+
+            fb_ext_chain = gen_mod.build_fallback_long_brief(
+                "Quiet my mind.", style=style, no_intro_outro=True, length_key="extended"
+            )
+            self.assertEqual(len(fb_ext_chain.sections), 8)
+            self.assertAlmostEqual(sum(s.target_words for s in fb_ext_chain.sections), 2900, delta=5)
+            for sec in fb_ext_chain.sections:
                 self.assertFalse(gen_mod.is_intro_or_outro_section(sec.name))
 
     def test_brief_style_metadata_parsing_stripping_and_prompt_builders(self) -> None:
@@ -310,6 +342,7 @@ class TestAppAPI(unittest.TestCase):
         r_idx = self.client.get("/")
         self.assertEqual(r_idx.status_code, 200)
         self.assertIn("Hypno Studio", r_idx.text)
+        self.assertIn('value="12288">Extended · 25–30 min', r_idx.text)
 
         r_css = self.client.get("/static/styles.css")
         self.assertEqual(r_css.status_code, 200)
@@ -972,10 +1005,39 @@ class TestAppAPI(unittest.TestCase):
         for level, target in [("light", "4–6"), ("balanced", "8–12"), ("creative", "15–20")]:
             _, calls = self.writing_job("/api/prompts/develop", dict(body, expansion=level), "Rain.")
             self.assertIn(target, calls[0]["system_prompt"])
+            self.assertIn("Limit each sentence to 12 words.", calls[0]["user_prompt"])
+            self.assertEqual(calls[0]["max_tokens"], 1024)
+        _, unlimited_calls = self.writing_job("/api/prompts/develop", dict(body, expansion="unlimited"), "Rain.")
+        self.assertIn("no sentence or word limit", unlimited_calls[0]["system_prompt"])
+        self.assertNotIn("Limit each sentence to 12 words.", unlimited_calls[0]["user_prompt"])
+        self.assertIsNone(unlimited_calls[0]["max_tokens"])
         self.assertEqual(self.client.post("/api/prompts/develop", json=dict(body, expansion="huge")).status_code, 422)
-        result, calls = self.writing_job("/api/prompts/develop", dict(body, mode="brief"), "## Sections\n### Main\nRain.")
+        result, calls = self.writing_job("/api/prompts/develop", dict(body, mode="brief", expansion="unlimited"), "## Sections\n### Main\nRain.")
         self.assertTrue(result["structured"])
         self.assertNotIn("8–12", calls[0]["system_prompt"])
+        self.assertNotIn("no sentence or word limit", calls[0]["system_prompt"])
+        self.assertEqual(calls[0]["max_tokens"], 2048)
+
+    def test_stream_chat_completion_omits_max_tokens_when_none(self):
+        event = json.dumps({"choices": [{"delta": {"content": "Rain."}}]})
+        body = f"data: {event}\n\ndata: [DONE]\n\n".encode("utf-8")
+        captured: list[dict] = []
+
+        def fake_post(url, json, stream, timeout):
+            captured.append(json)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp.headers["Content-Type"] = "text/event-stream"
+            resp.raw = io.BytesIO(body)
+            return resp
+
+        with mock.patch.object(requests, "post", side_effect=fake_post):
+            text, _, _ = app_mod.stream_chat_completion("http://test", "sys", "usr", None, threading.Event(), lambda _: None)
+            self.assertEqual(text, "Rain.")
+            self.assertNotIn("max_tokens", captured[-1])
+            text, _, _ = app_mod.stream_chat_completion("http://test", "sys", "usr", 1024, threading.Event(), lambda _: None)
+            self.assertEqual(text, "Rain.")
+            self.assertEqual(captured[-1]["max_tokens"], 1024)
 
     def test_profile_privacy_validation_and_persistence(self):
         url = "/api/writing-preferences"
@@ -1193,6 +1255,49 @@ class TestAppAPI(unittest.TestCase):
                 self.assertEqual(section_call["system_prompt"], "IDENTITY SYSTEM PROMPT")
                 self.assertIn("Seamless chain mode", section_call["user_prompt"])
             self.assertNotIn("# closing", long_done["script"].lower())
+
+            # 3) Extended (~25–30 min) freeform: planner gets 2048 tokens; under-sized plan falls back to 10-section template
+            captured_calls.clear()
+            r_ext = self.client.post(
+                "/api/generate",
+                json={
+                    "prompt": "Guide a deep evening forest walk.",
+                    "system_prompt": "CLASSIC SYSTEM PROMPT",
+                    "style": "classic",
+                    "mode": "auto",
+                    "max_tokens": 12288,
+                    "auto_lint": True,
+                },
+            )
+            self.assertEqual(r_ext.status_code, 200)
+            ext_events = parse_sse_events(self.client.get(f"/api/jobs/{r_ext.json()['job_id']}/events").text)
+            ext_done = [d for t, d in ext_events if t == "done"][0]["result"]
+            self.assertEqual(ext_done["mode_used"], "freeform")
+            self.assertEqual(ext_done["length_used"], "extended")
+            self.assertEqual(captured_calls[0]["max_tokens"], 2048)
+            self.assertIn("2,900 spoken words", captured_calls[0]["user_prompt"])
+            # Mock planner returned only 4 sections (< 6), so fallback 10-section extended brief ran
+            self.assertEqual(len(captured_calls), 11)
+
+            # 4) Extended prompt saves and loads with max_tokens=12288 and length='extended'
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(app_mod, "SAVED_PROMPTS_DIR", Path(td)):
+                r_save = self.client.post(
+                    "/api/prompts/save",
+                    json={
+                        "name": "deep_forest",
+                        "prompt": "Guide a deep evening forest walk.",
+                        "style": "classic",
+                        "mode": "freeform",
+                        "max_tokens": 12288,
+                        "length": "extended",
+                    },
+                )
+                self.assertEqual(r_save.status_code, 200)
+                self.assertEqual(r_save.json()["max_tokens"], 12288)
+                self.assertEqual(r_save.json()["length"], "extended")
+                loaded = self.client.get("/api/prompts/deep_forest.json").json()
+                self.assertEqual(loaded["max_tokens"], 12288)
+                self.assertEqual(loaded["length"], "extended")
 
     def test_render_rejects_wrong_engine_voice(self) -> None:
         resp = self.client.post(

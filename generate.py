@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -51,7 +52,21 @@ LENGTH_PRESETS: dict[str, dict[str, Any]] = {
         "duration_hint": "10 to 12 minutes",
         "brief_scale": 2.0,
     },
+    "extended": {
+        "label": "Extended",
+        "max_tokens": 12288,
+        "target_words": 2900,
+        "min_words": 2400,
+        "max_words": 3400,
+        "line_range": "275 to 360",
+        "duration_hint": "25 to 30 minutes",
+        "brief_scale": 5.0,
+    },
 }
+
+LengthKey = Literal["short", "standard", "long", "extended"]
+MULTI_SECTION_LENGTHS: tuple[str, ...] = ("long", "extended")
+MAX_SCALED_SECTION_WORDS = 380
 
 SessionPart = Literal["induction", "main", "awakener"]
 SESSION_PARTS: tuple[SessionPart, ...] = ("induction", "main", "awakener")
@@ -139,7 +154,7 @@ def resolve_length_preset(
     length: str | None = None,
     max_tokens: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Resolve a canonical length key ('short'|'standard'|'long') and preset dict."""
+    """Resolve a canonical length key ('short'|'standard'|'long'|'extended') and preset dict."""
     if length:
         norm = length.strip().lower()
         if norm in LENGTH_PRESETS:
@@ -152,7 +167,9 @@ def resolve_length_preset(
             return "short", LENGTH_PRESETS["short"]
         if max_tokens <= 3840:
             return "standard", LENGTH_PRESETS["standard"]
-        return "long", LENGTH_PRESETS["long"]
+        if max_tokens <= 7168:
+            return "long", LENGTH_PRESETS["long"]
+        return "extended", LENGTH_PRESETS["extended"]
     return "standard", LENGTH_PRESETS["standard"]
 
 
@@ -490,6 +507,69 @@ def check_loop_guard(text: str) -> tuple[bool, int]:
     return distinct < LOOP_MIN_DISTINCT, distinct
 
 
+def split_oversized_sections(
+    sections: list[BriefSection],
+    max_words: int = MAX_SCALED_SECTION_WORDS,
+) -> list[BriefSection]:
+    """Split very large sections into balanced parts so each LLM call stays in its sweet spot."""
+    result: list[BriefSection] = []
+    for sec in sections:
+        if sec.target_words <= max_words:
+            result.append(sec)
+            continue
+        part_count = max(2, math.ceil(sec.target_words / 340))
+        base, rem = divmod(sec.target_words, part_count)
+        for idx in range(part_count):
+            words = base + (1 if idx < rem else 0)
+            if idx == 0:
+                stage_note = (
+                    f"(Part 1 of {part_count} of this section: open and develop the first stage calmly "
+                    "without rushing ahead.)"
+                )
+            elif idx == part_count - 1:
+                stage_note = (
+                    f"(Part {part_count} of {part_count} of this section: deepen and smoothly complete "
+                    "this section's arc without repeating earlier parts.)"
+                )
+            else:
+                stage_note = (
+                    f"(Part {idx + 1} of {part_count} of this section: continue seamlessly from the "
+                    "previous part with fresh imagery and deeper pacing, without repeating earlier lines.)"
+                )
+            result.append(
+                BriefSection(
+                    name=f"{sec.name} - part {idx + 1}",
+                    target_words=words,
+                    instructions=f"{sec.instructions}\n{stage_note}",
+                )
+            )
+    return result
+
+
+def scale_brief_to_target(
+    brief: SessionBrief,
+    target_total: int,
+    *,
+    split_oversized: bool = False,
+) -> SessionBrief:
+    """Proportionally rescale a brief's section word budgets to match target_total."""
+    current = sum(s.target_words for s in brief.sections)
+    if current <= 0:
+        return brief
+    ratio = target_total / float(current)
+    scaled = [
+        BriefSection(
+            name=s.name,
+            target_words=max(50, int(round(s.target_words * ratio))),
+            instructions=s.instructions,
+        )
+        for s in brief.sections
+    ]
+    if split_oversized:
+        scaled = split_oversized_sections(scaled)
+    return SessionBrief(title=brief.title, overall_notes=brief.overall_notes, sections=scaled, style=brief.style)
+
+
 def apply_brief_options(
     brief: SessionBrief,
     length_key: str = "standard",
@@ -516,14 +596,21 @@ def apply_brief_options(
         )
         for s in sections
     ]
+    if scale > 2.0:
+        scaled = split_oversized_sections(scaled)
     return SessionBrief(title=brief.title, overall_notes=brief.overall_notes, sections=scaled, style=brief.style)
 
 
-Expansion = Literal["light", "balanced", "creative"]
+Expansion = Literal["light", "balanced", "creative", "unlimited"]
 EXPANSIONS = {
     "light": "Aim for 5 short sentences (4–6). Clarify and organize only the ideas already present.",
     "balanced": "Aim for 10 short, clear sentences (8–12). Develop only closely related ideas.",
     "creative": "Aim for 16 short sentences (15–20). Explore a few new angles within the original goal.",
+    "unlimited": (
+        "Write with no sentence or word limit. Expand the notes thoroughly and richly across the full "
+        "arc of the session, exploring vivid sensory details, atmosphere, pacing, transitions, and "
+        "varied angles within the original goal."
+    ),
 }
 
 
@@ -555,6 +642,12 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
             "or global persona definitions. Preserve existing section names and word targets "
             "unless directed otherwise. New sections should total about 550 words before length scaling."
         )
+    elif expansion == "unlimited":
+        system += (
+            " Write plain text without headings or lists. " + EXPANSIONS[expansion]
+            + " Write clear instructions to the writer with as much detail and as many sentences "
+            "as the concept warrants, without padding or repetition."
+        )
     else:
         system += (
             " Write plain text without headings or lists. " + EXPANSIONS[expansion]
@@ -575,13 +668,22 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
     if directions.strip():
         user += f"\n\nNew directions:\n{directions.strip()}"
     if not structured:
-        user += (
-            "\n\nReturn only the expanded notes for the writer. " + EXPANSIONS[expansion]
-            + " Put each short sentence on its own line without numbering. Start with editing verbs "
-            "such as Describe, Emphasize, Keep, Mention or Avoid. Example of the requested style: "
-            "'Describe the setting in simple terms. Keep the tone warm.' "
-            "Never address the listener or write dialogue. Limit each sentence to 12 words."
-        )
+        if expansion == "unlimited":
+            user += (
+                "\n\nReturn only the expanded notes for the writer. " + EXPANSIONS[expansion]
+                + " Put each sentence on its own line without numbering. Start with editing verbs "
+                "such as Describe, Emphasize, Keep, Mention or Avoid. Example of the requested style: "
+                "'Describe the setting in simple terms. Keep the tone warm.' "
+                "Never address the listener or write dialogue."
+            )
+        else:
+            user += (
+                "\n\nReturn only the expanded notes for the writer. " + EXPANSIONS[expansion]
+                + " Put each short sentence on its own line without numbering. Start with editing verbs "
+                "such as Describe, Emphasize, Keep, Mention or Avoid. Example of the requested style: "
+                "'Describe the setting in simple terms. Keep the tone warm.' "
+                "Never address the listener or write dialogue. Limit each sentence to 12 words."
+            )
     return system, user
 
 
@@ -646,13 +748,18 @@ def build_long_outline_prompts(
     style: str = "classic",
     no_intro_outro: bool = False,
     parts: list[SessionPart] | None = None,
+    length_key: str = "long",
 ) -> tuple[str, str]:
     """Plan against the same section names and budgets used if planning fails."""
+    key, preset = resolve_length_preset(length=length_key)
+    if key not in MULTI_SECTION_LENGTHS:
+        key, preset = "long", LENGTH_PRESETS["long"]
     norm_style = style.strip().lower() if style else "classic"
     selected = resolve_parts(parts, no_intro_outro)
-    template = build_fallback_long_brief(prompt, norm_style, parts=selected)
+    template = build_fallback_long_brief(prompt, norm_style, parts=selected, length_key=key)
     section_count = len(template.sections)
     arc_hint = ", ".join(f"### {s.name} (~{s.target_words} words)" for s in template.sections)
+    target_words = int(preset["target_words"])
 
     planner_system = (
         "You are a structured hypnosis session planner. Output ONLY a Markdown session brief "
@@ -665,8 +772,9 @@ def build_long_outline_prompts(
         "Do not write any script lines or tags; write only the planning brief."
     )
     planner_user = (
-        f"Expand this user prompt into a rich, cohesive {section_count}-section Markdown brief for a LONG "
-        f"(~10–12 minute, ~1,150 spoken words total) audio session in '{norm_style}' style.\n"
+        f"Expand this user prompt into a rich, cohesive {section_count}-section Markdown brief for an "
+        f"{preset['label'].upper()} (~{preset['duration_hint']}, ~{target_words:,} spoken words total) "
+        f"audio session in '{norm_style}' style.\n"
         f"{parts_directive(selected, norm_style)}\nUse these exact headings in order: {arc_hint}.\n"
         "Actively fill in the blanks: invent complementary sensory imagery, concrete psychological angles, "
         "and distinct escalating themes across sections so they build naturally without repeating each other.\n\n"
@@ -675,16 +783,140 @@ def build_long_outline_prompts(
     return planner_system, planner_user
 
 
+def _build_extended_sections(clean_prompt: str, norm_style: str, selected: list[SessionPart]) -> list[BriefSection]:
+    """Build an 8–10 section arc (~2900 words total) keeping every section in the ~240–370 word sweet spot."""
+    if norm_style == "mantra":
+        core = [
+            BriefSection("mantra cycle one", 290, f"Explicitly cue the listener before introducing two concise first-person mantras (max 10 words each) derived from ({clean_prompt}), establishing a calm, unhurried rhythm without passive body narration."),
+            BriefSection("mantra cycle two", 300, f"Explicitly cue each new concise first-person mantra (max 10 words each) exploring a fresh angle of ({clean_prompt})."),
+            BriefSection("mantra cycle three", 300, f"Explicitly cue two grounded first-person mantras (max 10 words each) connecting ({clean_prompt}) to calm, familiar everyday moments."),
+            BriefSection("mantra cycle four", 300, f"Explicitly cue two deeper first-person mantras (max 10 words each) reinforcing ease, steadiness, and trust around ({clean_prompt})."),
+            BriefSection("mantra cycle five", 300, f"Explicitly cue fresh variations of concise first-person mantras (max 10 words each) deepening emotional resonance with ({clean_prompt})."),
+            BriefSection("reinforcement one", 290, f"Cue each repetition round clearly as you return to the key concise first-person mantras (max 10 words each) of ({clean_prompt}) with slower, steadier cadence."),
+            BriefSection("reinforcement two", 290, f"Cue another calm round linking the central short first-person mantras (max 10 words each) of ({clean_prompt}) to realistic daily situations."),
+            BriefSection("deep echo", 280, f"Lead the final cued mantra round bringing the core short first-person phrases (max 10 words each) of ({clean_prompt}) together calmly so the mindset lingers effortlessly afterward."),
+        ]
+    elif norm_style == "identity":
+        core = [
+            BriefSection("identity foundation", 290, f"Establish the core qualities and grounded mindset around: {clean_prompt}."),
+            BriefSection("identity deepening", 300, f"Deepen the felt sense of embodying ({clean_prompt}) with calm, steady conviction."),
+            BriefSection("identity practice", 300, f"Explore varied angles and realistic everyday situations that naturally express: {clean_prompt}."),
+            BriefSection("everyday presence", 300, f"Describe ordinary daily moments where ({clean_prompt}) shows up effortlessly in posture, voice, and attention."),
+            BriefSection("behavioral imprint", 300, f"Connect concrete everyday choices and calm reflexes to: {clean_prompt}."),
+            BriefSection("inner steadiness", 290, f"Reinforce quiet resilience and composure around ({clean_prompt}) even during busy or demanding moments."),
+            BriefSection("deep reinforcement", 290, f"Layer the strongest traits of ({clean_prompt}) together into an unhurried, unified perspective."),
+            BriefSection("lasting integration", 280, f"Bring every thread of ({clean_prompt}) into a calm, natural, enduring sense of self."),
+        ]
+    else:
+        core = [
+            BriefSection("deepener one", 290, f"Guide an unhurried initial deepening descent (such as slow breaths, gentle heaviness, or quiet steps) preparing the listener for: {clean_prompt}."),
+            BriefSection("deepener two", 290, f"Deepen stillness further with a peaceful sensory sanctuary where thoughts settle softly around: {clean_prompt}."),
+            BriefSection("core suggestions one", 310, f"Introduce the primary hypnotic suggestions around: {clean_prompt}, using vivid sensory imagery and unhurried pacing."),
+            BriefSection("core suggestions two", 310, f"Approach ({clean_prompt}) from fresh emotional and perceptual angles, layering ease, mental quiet, and steady attention."),
+            BriefSection("core suggestions three", 310, f"Deepen absorption into ({clean_prompt}) through immersive metaphors and gentle somatic cues."),
+            BriefSection("reinforcement one", 300, f"Connect ({clean_prompt}) to realistic, familiar everyday situations where the mindset surfaces naturally."),
+            BriefSection("reinforcement two", 290, f"Strengthen quiet confidence and lasting calm around ({clean_prompt}), revisiting key feelings from a fresh angle without repeating lines."),
+            BriefSection("deep integration", 290, f"Bring all threads of ({clean_prompt}) together into calm, lingering stillness so the suggestions settle deeply."),
+        ]
+
+    sections: list[BriefSection] = []
+    if "induction" in selected:
+        if "main" in selected:
+            if norm_style == "mantra":
+                sections.extend([
+                    BriefSection("framing", 220, "Introduce the extended mantra session and settle into relaxed, awake attention."),
+                    BriefSection("priming", 220, "Settle breathing and establish the calm rhythm of cued repetition."),
+                ])
+            else:
+                sections.extend([
+                    BriefSection("induction - settling", 220, "Settle comfortably and notice the slow, unhurried rhythm of breathing."),
+                    BriefSection("induction - relaxation", 240, "Release tension gradually from head to toe, guiding attention gently inward."),
+                ])
+        elif selected == ["induction"]:
+            sections.extend([
+                BriefSection("induction - settling", 350, "Find a comfortable position and let outside concerns wait."),
+                BriefSection("induction - breath", 360, "Follow the slow, steady rhythm of each inhale and exhale."),
+                BriefSection("induction - upper body", 370, "Soften the forehead, jaw, neck, shoulders, and arms."),
+                BriefSection("induction - lower body", 370, "Let warmth and ease move gently through the torso, legs, and feet."),
+                BriefSection("induction - quiet mind", 360, "Allow passing thoughts to drift like distant clouds without holding onto them."),
+                BriefSection("induction - sensory focus", 370, "Narrow attention gently to a single calm, grounding sensory image."),
+                BriefSection("induction - gentle drift", 360, "Notice how effortlessly awareness softens into deeper quiet."),
+                BriefSection("induction - deep stillness", 360, "Rest comfortably in steady, receptive stillness ready for what follows."),
+            ])
+        else:
+            sections.extend([
+                BriefSection("induction - settling", 360, "Find a comfortable position and notice the breath."),
+                BriefSection("induction - relaxation", 370, "Slowly relax the body from head to toe."),
+                BriefSection("induction - focus", 360, "Narrow attention gently to a quiet sensory image."),
+                BriefSection("induction - stillness", 360, "Rest calmly in steady, focused stillness."),
+            ])
+
+    if "main" in selected:
+        if len(selected) == 3:
+            sections.extend([*core[:6], core[-1]])
+        elif len(selected) == 2:
+            sections.extend([*core[:6], core[-1]])
+        else:
+            sections.extend(core)
+
+    if "awakener" in selected:
+        if "main" in selected:
+            sections.append(
+                BriefSection(
+                    "awakener",
+                    240,
+                    "Count up unhurriedly from one to five, returning gradually and comfortably to clear, grounded alertness.",
+                )
+            )
+        elif selected == ["awakener"]:
+            sections.extend([
+                BriefSection("awakener - breath", 360, "Invite a slightly deeper breath and notice the gentle rise of the chest."),
+                BriefSection("awakener - warmth", 360, "Feel quiet energy returning slowly to the center of the body."),
+                BriefSection("awakener - fingers and toes", 360, "Bring light, easy awareness to fingers, hands, ankles, and feet."),
+                BriefSection("awakener - body awareness", 370, "Notice the solid support of the chair or surface beneath you."),
+                BriefSection("awakener - sounds", 360, "Let familiar sounds in the room come back into clear, calm focus."),
+                BriefSection("awakener - clarity", 370, "Feel the mind brightening gently, carrying forward calm and focus."),
+                BriefSection("awakener - count up", 360, "Count unhurriedly from one to five, growing lighter and clearer on each number."),
+                BriefSection("awakener - full alertness", 360, "Open the eyes comfortably and finish refreshed, grounded, and fully alert."),
+            ])
+        else:
+            sections.extend([
+                BriefSection("awakener - awareness", 360, "Gently bring attention back to breathing and physical sensations."),
+                BriefSection("awakener - sensation", 360, "Notice the weight and warmth of the body resting in the room."),
+                BriefSection("awakener - movement", 360, "Invite gentle movement into fingers, shoulders, and posture."),
+                BriefSection("awakener - alertness", 370, "Count up from one to five, returning smoothly to clear, comfortable alertness."),
+            ])
+
+    return sections
+
+
 def build_fallback_long_brief(
     prompt: str,
     style: str = "classic",
     no_intro_outro: bool = False,
     parts: list[SessionPart] | None = None,
+    length_key: str = "long",
 ) -> SessionBrief:
-    """Deterministic fallback multi-section brief totaling ~1150 words when outline parsing fails."""
+    """Deterministic fallback multi-section brief totaling ~1150 (long) or ~2900 (extended) words."""
+    key, preset = resolve_length_preset(length=length_key)
+    if key not in MULTI_SECTION_LENGTHS:
+        key, preset = "long", LENGTH_PRESETS["long"]
+    target_total = int(preset["target_words"])
     norm_style = style.strip().lower() if style else "classic"
     clean_prompt = strip_brief_metadata(prompt)
     selected = resolve_parts(parts, no_intro_outro)
+
+    if key == "extended":
+        sections = _build_extended_sections(clean_prompt, norm_style, selected)
+        scale = target_total / sum(s.target_words for s in sections)
+        for section in sections:
+            section.target_words = round(section.target_words * scale)
+        return SessionBrief(
+            title="Extended Deep Session",
+            overall_notes=f"User prompt:\n{clean_prompt}",
+            sections=sections,
+            style=norm_style,
+        )
 
     if norm_style == "mantra":
         core = [
@@ -737,7 +969,7 @@ def build_fallback_long_brief(
                                      "Count up from one to five, returning smoothly to clear, comfortable alertness."))
 
     # The length preset applies to the whole selected piece, even for one part.
-    scale = 1150 / sum(s.target_words for s in sections)
+    scale = target_total / sum(s.target_words for s in sections)
     for section in sections:
         section.target_words = round(section.target_words * scale)
 
@@ -1023,7 +1255,7 @@ def main() -> int:
         "--length",
         choices=list(LENGTH_PRESETS),
         default="standard",
-        help="Scale target length: short, standard, or long (default: standard)",
+        help="Scale target length: short, standard, long, or extended (default: standard)",
     )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--parts", nargs="+", choices=SESSION_PARTS,

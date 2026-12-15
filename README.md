@@ -42,7 +42,7 @@ Freeform length applies to the selected piece. Markdown briefs hold session-spec
 
 ### Develop a prompt and revise a script
 
-1. Type a few notes in **Prompt** and click **Develop prompt** to draft immediately, or **Start with directions** to add guidance first. For plain text, **Balanced** aims for about ten short sentences (8–12), **Light** for 4–6 and **Creative** for 15–20. Studio remembers this choice separately from audio length. **Markdown brief** can turn notes into sections. **Auto-detect** keeps an existing brief structured. Sentence targets only apply to plain text.
+1. Type a few notes in **Prompt** and click **Develop prompt** to draft immediately, or **Start with directions** to add guidance first. For plain text, **Balanced** aims for about ten short sentences (8–12), **Light** for 4–6, **Creative** for 15–20 and **Unlimited** removes the sentence and output-token limits (bounded only by the model’s context window). Studio remembers this choice separately from audio length. **Markdown brief** can turn notes into sections. **Auto-detect** keeps an existing brief structured. Sentence targets only apply to plain text.
 2. Compare the draft with your notes. Edit it, **Try again** from the same source, or choose **Use prompt**. You can develop it again, restore the previous prompt, save a version in the prompt library or **Generate script**.
 3. Click **Revise script** in the editor or **Revise script from this mix** under the audio player, including after opening a saved review. Choose a starting point and describe your changes. For example, “Keep the opening and replace the countdown with a quiet ending.”
 

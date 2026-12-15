@@ -403,7 +403,7 @@ def _normalize_saved_prompt_payload(path: Path, data: dict[str, Any]) -> dict[st
         max_tokens = int(data.get("max_tokens", 3072))
     except (TypeError, ValueError):
         max_tokens = 3072
-    max_tokens = max(256, min(8192, max_tokens))
+    max_tokens = max(256, min(16384, max_tokens))
     raw_length = data.get("length")
     try:
         length_key, _ = gen_mod.resolve_length_preset(
@@ -514,7 +514,7 @@ def stream_chat_completion(
     base_url: str,
     system_prompt: str,
     user_prompt: str,
-    max_tokens: int,
+    max_tokens: int | None,
     cancel_event: threading.Event,
     on_token: Any,
     enable_thinking: bool = False,
@@ -529,9 +529,10 @@ def stream_chat_completion(
             {"role": "user", "content": user_prompt},
         ],
         "stream": True,
-        "max_tokens": max_tokens,
         **gen_mod.SAMPLING_PARAMS,
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     if not enable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
     if response_schema is not None:
@@ -895,7 +896,8 @@ class PipelineManager:
                 )
                 job.stage = "Developing prompt…"
                 job.emit("status", {"stage": job.stage})
-                draft = self._stream_draft(job, req.personalize(system), user, 2048 if structured else 1024)
+                dev_max_tokens = 2048 if structured else (None if req.expansion == "unlimited" else 1024)
+                draft = self._stream_draft(job, req.personalize(system), user, dev_max_tokens)
                 if structured and try_parse_structured_brief(draft) is None:
                     raise ValueError("The model returned an invalid Markdown brief. Try again or choose Freeform.")
                 job.stage = "Prompt ready"
@@ -980,8 +982,8 @@ class PipelineManager:
                 "Brief mode requires '## Sections' with '### <section>' headings (or multiple '## ' sections). "
                 "Switch to Auto or Freeform mode for plain prompts."
             )
-        if length_key == "long":
-            return self._generate_long_freeform(job, req), "freeform"
+        if length_key in gen_mod.MULTI_SECTION_LENGTHS:
+            return self._generate_long_freeform(job, req, length_key=length_key), "freeform"
         return self._generate_freeform(job, req, length_key=length_key), "freeform"
 
     def _generate_freeform(
@@ -1012,7 +1014,7 @@ class PipelineManager:
             expected_parts=req.parts if "parts" in req.model_fields_set else None,
         )
 
-    def _stream_draft(self, job: JobState, system: str, user: str, max_tokens: int,
+    def _stream_draft(self, job: JobState, system: str, user: str, max_tokens: int | None,
                       expected_parts: list[gen_mod.SessionPart] | None = None) -> str:
         last_err: Exception | None = None
 
@@ -1059,16 +1061,20 @@ class PipelineManager:
 
         raise RuntimeError(f"Generation failed after {gen_mod.MAX_RETRIES + 1} attempts: {last_err}")
 
-    def _generate_long_freeform(self, job: JobState, req: GenerateRequest) -> str:
-        """Expand a freeform prompt into a multi-section plan (~1150 words) and stream section-by-section."""
-        job.stage = "Planning long session structure..."
+    def _generate_long_freeform(self, job: JobState, req: GenerateRequest, length_key: str = "long") -> str:
+        """Expand a freeform prompt into a multi-section plan (~1150 long / ~2900 extended words) and stream section-by-section."""
+        key, preset = gen_mod.resolve_length_preset(length=length_key)
+        label = preset["label"].lower()
+        planner_tokens = 2048 if key == "extended" else 1024
+        min_sections = 6 if key == "extended" else 3
+        job.stage = f"Planning {label} session structure..."
         job.progress = 0.03
         job.emit(
             "status",
             {
                 "stage": job.stage,
                 "progress": job.progress,
-                "log": f"Expanding prompt into a multi-section long-session plan ({req.style}, {' + '.join(req.parts)})...",
+                "log": f"Expanding prompt into a multi-section {label}-session plan ({req.style}, {' + '.join(req.parts)})...",
             },
         )
 
@@ -1076,6 +1082,7 @@ class PipelineManager:
             prompt=req.prompt,
             style=req.style,
             parts=req.parts,
+            length_key=key,
         )
         planned_brief: gen_mod.SessionBrief | None = None
         try:
@@ -1083,17 +1090,23 @@ class PipelineManager:
                 base_url=self.llm_base_url,
                 system_prompt=req.personalize(planner_sys),
                 user_prompt=gen_mod.with_directions(planner_user, req.directions),
-                max_tokens=1024,
+                max_tokens=planner_tokens,
                 cancel_event=job.cancel_event,
                 on_token=lambda _tok: None,
             )
             parsed = try_parse_structured_brief(outline_text)
-            if parsed is not None and len(parsed.sections) >= 3:
+            if parsed is not None and len(parsed.sections) >= min_sections:
                 planned_brief = gen_mod.apply_brief_options(
                     parsed,
                     length_key="standard",
                     parts=req.parts,
                 )
+                if key == "extended":
+                    planned_brief = gen_mod.scale_brief_to_target(
+                        planned_brief,
+                        int(preset["target_words"]),
+                        split_oversized=True,
+                    )
                 job.emit(
                     "status",
                     {
@@ -1107,7 +1120,7 @@ class PipelineManager:
             job.emit(
                 "status",
                 {
-                    "stage": "Using fallback long-session plan...",
+                    "stage": f"Using fallback {label}-session plan...",
                     "log": f"Outline planner fallback ({exc}); using structured template.",
                 },
             )
@@ -1117,6 +1130,7 @@ class PipelineManager:
                 prompt=req.prompt,
                 style=req.style,
                 parts=req.parts,
+                length_key=key,
             )
 
         return self._generate_from_brief(job, req, planned_brief)
@@ -1768,8 +1782,8 @@ class WritingRequest(PartSelection):
     profile: catalog.Profile = "balanced"
     llm: catalog.LlmId = catalog.DEFAULT_LLM
     style: Literal["classic", "mantra", "identity"] = "classic"
-    max_tokens: int = Field(default=3072, ge=256, le=8192)
-    length: Literal["short", "standard", "long"] | None = None
+    max_tokens: int = Field(default=3072, ge=256, le=16384)
+    length: gen_mod.LengthKey | None = None
     session_rules: list[prefs.Rule] = Field(default_factory=list, exclude=True, repr=False)
     paused_rules: set[uuid.UUID] = Field(default_factory=set, exclude=True, repr=False)
     _global_rules: list[prefs.Rule] = PrivateAttr(default_factory=list)
@@ -1831,8 +1845,8 @@ class SavePromptRequest(PartSelection):
     prompt: str = Field(..., min_length=1)
     style: Literal["classic", "mantra", "identity"] = "classic"
     mode: Literal["auto", "freeform", "brief"] = "auto"
-    max_tokens: int = Field(default=3072, ge=256, le=8192)
-    length: Literal["short", "standard", "long"] | None = None
+    max_tokens: int = Field(default=3072, ge=256, le=16384)
+    length: gen_mod.LengthKey | None = None
 
 
 class CreateBriefRequest(BaseModel):

@@ -20,7 +20,7 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
   const checkDirections = preferences.watch(directions);
   field("preferences").onclick = () => preferences.open("", undefined, result ? again : null);
   const segmenter = new Intl.Segmenter(undefined, {granularity: "sentence"});
-  const ranges = {light: [4, 6], balanced: [8, 12], creative: [15, 20]};
+  const ranges = {light: [4, 6], balanced: [8, 12], creative: [15, 20], unlimited: null};
   let session;
   let result;
   let running = false;
@@ -34,11 +34,11 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
     const words = draft.value.match(/\S+/g)?.length || 0;
     const sentences = words && session.develop && !result?.structured
       ? [...segmenter.segment(draft.value.trim())].length : 0;
-    const [min, max] = ranges[level.value];
-    const outside = sentences > 0 && (sentences < min || sentences > max);
+    const range = ranges[level.value];
+    const outside = Boolean(range) && sentences > 0 && (sentences < range[0] || sentences > range[1]);
     const counts = [];
     if (sentences) counts.push(sentences + (sentences === 1 ? " sentence" : " sentences"));
-    if (outside) counts.push("target " + min + "–" + max);
+    if (outside) counts.push("target " + range[0] + "–" + range[1]);
     if (words) counts.push(words + (words === 1 ? " word" : " words"));
     field("count").classList.toggle("badge", outside);
     field("count").textContent = counts.join(" · ");
