@@ -21,8 +21,13 @@ SPEED_MIN, SPEED_MAX = 0.6, 1.0
 MAX_WORDS_PER_LINE = 25
 MAX_CONSECUTIVE_REPEATS = 3
 
+MANTRA_MAX_WORDS = 10
 MANTRA_REP_PAUSE_MIN = 2.5
 MANTRA_REP_PAUSE_MAX = 8.0
+MANTRA_SLOWER_PAUSE_MAX = PAUSE_MAX
+MANTRA_SLOWER_PACE_SCALE = 1.5
+MANTRA_EXTRA_SLOW_PACE_SCALE = 1.75
+MANTRA_PACE_SCALE_MAX = 2.0
 MANTRA_NARRATOR_PAUSE_MAX = 2.0
 MANTRA_CUE_PAUSE_MAX = 1.0
 
@@ -81,11 +86,54 @@ _PLURAL_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _CONTINUATION_CUE_RE = re.compile(
-    r"(?:\b(?:say|speak|repeat|echo|whisper)\s+(?:it|that|this|them|the\s+(?:words?|phrase|mantra|line))?"
+    r"(?:\b(?:say|speak|repeat|echo|whisper)\s+(?:it|that|this|them|those(?:\s+(?:words?|phrases?|mantras?|lines?))?|the\s+(?:words?|phrase|mantra|line))?"
     r"(?:\s+\w+){0,3}\s+(?:again|once\s+more|one\s+more\s+time)\b"
-    r"|\b(?:say|speak|echo|whisper)\s+it\b"
+    r"|\b(?:say|speak|repeat|echo|whisper)\s+(?:it|them|those(?:\s+(?:words?|phrases?|mantras?|lines?))?)\b"
+    r"|\b(?:say|speak|repeat|echo|whisper)\b[^.!?;]*\b(?:slower|more\s+slowly|half\s+speed|half\s+as\s+fast)\b"
     r"|\b(?:once\s+more|one\s+more\s+time)\b"
-    r"|^\s*(?:(?:good|yes|lovely|wonderful|that\s+is\s+it|that's\s+it|now|and)\s*[.,!]*\s*)*again\b)",
+    r"|^\s*(?:(?:good|yes|lovely|wonderful|that\s+is\s+it|that's\s+it|now|and)\s*[.,!…]*\s*)*again\b)",
+    re.IGNORECASE,
+)
+_BARE_SLOWER_CUE_RE = re.compile(
+    r"^\s*(?:(?:good|yes|lovely|wonderful|that\s+is\s+it|that's\s+it|now|and)\s*[.,!…]*\s*)*"
+    r"(?:(?:even|much|still|a\s+little)\s+)?slower"
+    r"(?:\s+(?:now|this\s+time))?"
+    r"(?:\s*[.,!…]+(?:\s*(?:and\s+)?(?:mean\s+it|feel\s+(?:it|every\s+word|each\s+word)|let\s+(?:it|each\s+word|every\s+word)\s+sink\s+in)[^.!?;]*[.,!…]*)?)?\s*$",
+    re.IGNORECASE,
+)
+_ANAPHORIC_TARGET_RE = re.compile(
+    r"\b(?:say|speak|repeat|echo|whisper)\s+(?:it|that|them|those(?:\s+(?:words?|phrases?|mantras?|lines?))?|"
+    r"the\s+(?:words?|phrase|mantra|line))\b",
+    re.IGNORECASE,
+)
+_EXTRA_SLOW_CUE_RE = re.compile(
+    r"(?:\b(?:even|much|still|far|way)\s+slower\b"
+    r"|\b(?:very|extra|super|deliberately|painfully|agonizingly)\s+slow(?:ly)?\b"
+    r"|\b(?:half\s+(?:speed|as\s+fast)|twice\s+as\s+slow)\b"
+    r"|\b(?:word\s+by\s+word|one\s+word\s+at\s+a\s+time|syllable\s+by\s+syllable|each\s+syllable)\b"
+    r"|\b(?:draw(?:n|ing)?\s+out|stretch(?:ed|ing)?\s+(?:out|each\s+word|the\s+words?|every\s+word)|"
+    r"drag(?:ged|ging)?\s+out|linger(?:ing)?\s+on\s+(?:each|every)\s+word|space\s+(?:each|every)\s+(?:word|syllable))\b)",
+    re.IGNORECASE,
+)
+_COMPARATIVE_SLOW_CUE_RE = re.compile(
+    r"(?:\bslower\b"
+    r"|\bmore\s+slowly\b"
+    r"|\bslow\s+(?:it|them|that|this|the\s+(?:words?|phrase|mantra|line))?\s*down\b)",
+    re.IGNORECASE,
+)
+_DELIBERATE_SLOW_CUE_RE = re.compile(
+    r"(?:\btake\s+your\s+time\b"
+    r"|\blet\s+(?:each|every)\s+(?:word|syllable)\s+(?:sink|settle|linger|echo|land)\b"
+    r"|\bfeel\s+(?:each|every)\s+word\b"
+    r"|\bin\s+slow\s+motion\b)",
+    re.IGNORECASE,
+)
+_REPEAT_SLOW_CUE_RE = re.compile(
+    r"(?:\bslowly\b|\bnice\s+and\s+slow\b|\bso\s+slow\b|\bunhurried(?:ly)?\b)",
+    re.IGNORECASE,
+)
+_KEEP_SLOW_CUE_RE = re.compile(
+    r"\b(?:just\s+as\s+slow(?:ly)?|keep\s+it\s+slow|stay\s+slow)\b",
     re.IGNORECASE,
 )
 _INITIAL_CUE_RE = re.compile(
@@ -110,16 +158,54 @@ def _mantra_section_part(heading_line: str) -> Literal["induction", "main", "awa
     return "main"
 
 
-def mantra_repetition_pause(text: str, speed: float = 0.9) -> float:
-    """Compute a listener repetition window scaled to word count and speed.
+def cue_pace_scale(
+    text: str,
+    *,
+    is_repeat: bool = False,
+    prev_pace_scale: float = 1.0,
+) -> float:
+    """Return the repetition pause multiplier requested by a cue line (1.0 = normal)."""
+    cleaned = _REFLECTIVE_REPEAT_RE.sub("", text.strip())
+    if not cleaned.strip():
+        return 1.0
+    if _EXTRA_SLOW_CUE_RE.search(cleaned):
+        if is_repeat and prev_pace_scale >= MANTRA_EXTRA_SLOW_PACE_SCALE:
+            return min(prev_pace_scale + 0.25, MANTRA_PACE_SCALE_MAX)
+        return MANTRA_EXTRA_SLOW_PACE_SCALE
+    if _COMPARATIVE_SLOW_CUE_RE.search(cleaned):
+        if is_repeat and prev_pace_scale >= MANTRA_SLOWER_PACE_SCALE:
+            return min(prev_pace_scale + 0.25, MANTRA_PACE_SCALE_MAX)
+        return MANTRA_SLOWER_PACE_SCALE
+    if _DELIBERATE_SLOW_CUE_RE.search(cleaned):
+        return MANTRA_SLOWER_PACE_SCALE
+    if is_repeat and _REPEAT_SLOW_CUE_RE.search(cleaned):
+        return MANTRA_SLOWER_PACE_SCALE
+    if is_repeat and _KEEP_SLOW_CUE_RE.search(cleaned):
+        return max(prev_pace_scale, MANTRA_SLOWER_PACE_SCALE)
+    return 1.0
 
-    Formula: 1.0s buffer + (0.4s per word / speed), rounded to 0.5s, clamped to 2.5–8.0s.
+
+def mantra_repetition_pause(
+    text: str,
+    speed: float = 0.9,
+    pace_scale: float = 1.0,
+) -> float:
+    """Compute a listener repetition window scaled to word count, speed, and cue pace.
+
+    Formula: (1.0s buffer + 0.4s per word / speed) * pace_scale, rounded to 0.5s,
+    clamped to 2.5–8.0s normally (up to 10.0s when a cue asks for slower repetition).
     """
     words = len(_WORD_RE.findall(text))
     effective_speed = min(max(speed, SPEED_MIN), SPEED_MAX)
-    raw = 1.0 + words * (0.4 / effective_speed)
+    scale = max(pace_scale, 1.0)
+    raw = (1.0 + words * (0.4 / effective_speed)) * scale
     rounded = round(raw * 2.0) / 2.0
-    return min(max(rounded, MANTRA_REP_PAUSE_MIN), MANTRA_REP_PAUSE_MAX)
+    upper = MANTRA_SLOWER_PAUSE_MAX if scale > 1.0 else MANTRA_REP_PAUSE_MAX
+    result = min(max(rounded, MANTRA_REP_PAUSE_MIN), upper)
+    if scale > 1.0:
+        base = mantra_repetition_pause(text, speed, 1.0)
+        result = min(max(result, base + 0.5), upper)
+    return result
 
 
 def classify_repetition_cue(text: str) -> Literal["initial", "initial_plural", "continuation"] | None:
@@ -137,7 +223,7 @@ def classify_repetition_cue(text: str) -> Literal["initial", "initial_plural", "
     cleaned = _REFLECTIVE_REPEAT_RE.sub("", stripped)
     if not cleaned.strip():
         return None
-    if _CONTINUATION_CUE_RE.search(cleaned) and not _NEW_PHRASE_RE.search(cleaned):
+    if (_CONTINUATION_CUE_RE.search(cleaned) or _BARE_SLOWER_CUE_RE.search(cleaned)) and not _NEW_PHRASE_RE.search(cleaned):
         return "continuation"
     if _INITIAL_CUE_RE.search(cleaned):
         return "initial_plural" if _PLURAL_CUE_RE.search(cleaned) else "initial"
@@ -194,9 +280,11 @@ def _apply_mantra_lint(
     current_speed = 0.9
     pending_cue: Literal["initial", "initial_plural", "continuation"] | None = None
     pending_cue_line = 0
+    pending_cue_text: str | None = None
     active_round: Literal["initial", "initial_plural", "continuation"] | None = None
     last_mantra_text: str | None = None
     last_mantra_norm: str | None = None
+    last_mantra_pace_scale = 1.0
     seen_mantras_in_section: set[str] = set()
 
     def finish_section() -> None:
@@ -245,9 +333,11 @@ def _apply_mantra_lint(
             section_first_person_mantras = 0
             pending_cue = None
             pending_cue_line = 0
+            pending_cue_text = None
             active_round = None
             last_mantra_text = None
             last_mantra_norm = None
+            last_mantra_pace_scale = 1.0
             seen_mantras_in_section = set()
             out.append(line)
             i += 1
@@ -280,13 +370,24 @@ def _apply_mantra_lint(
 
         role: Literal["mantra", "cue", "narrator"] = "narrator"
         pause_target_text = line
+        active_pace_scale = 1.0
+        is_standalone_repeat = False
         if current_part == "main":
             cue_kind = classify_repetition_cue(line)
             if cue_kind is not None:
                 # Distinguish a pre-mantra cue ("Say it again." -> speaker repeats mantra) from a
-                # standalone repeat cue ("Say it again." -> listener repeats last_mantra_text in silence).
+                # standalone repeat cue ("Say it again." / "Now say the words slower." -> listener
+                # repeats last_mantra_text in silence).
                 standalone_repeat = False
-                if cue_kind == "continuation" and last_mantra_text is not None:
+                can_standalone = last_mantra_text is not None and (
+                    cue_kind == "continuation"
+                    or (
+                        cue_kind == "initial"
+                        and bool(_ANAPHORIC_TARGET_RE.search(line))
+                        and not bool(_NEW_PHRASE_RE.search(line))
+                    )
+                )
+                if can_standalone:
                     next_spoken, next_pause = peek_next_spoken_in_section(j)
                     first_cue_pause = (
                         float(PAUSE_RE.match(lines[trailing_pause_offsets[0]]).group(1))  # type: ignore[union-attr]
@@ -311,21 +412,38 @@ def _apply_mantra_lint(
 
                 if standalone_repeat and last_mantra_text is not None:
                     role = "mantra"
+                    is_standalone_repeat = True
                     pause_target_text = last_mantra_text
+                    active_pace_scale = cue_pace_scale(
+                        line,
+                        is_repeat=True,
+                        prev_pace_scale=last_mantra_pace_scale,
+                    )
+                    last_mantra_pace_scale = active_pace_scale
                     active_round = "continuation"
                     pending_cue = None
+                    pending_cue_text = None
                 else:
                     role = "cue"
                     pending_cue = cue_kind
                     pending_cue_line = spoken_line_no
+                    pending_cue_text = line
             elif is_first_person_mantra(line):
                 role = "mantra"
                 section_first_person_mantras += 1
                 norm = _norm_phrase(line)
                 is_new = norm not in seen_mantras_in_section
+                is_same_as_last = norm == last_mantra_norm
+                if pending_cue_text is not None:
+                    active_pace_scale = cue_pace_scale(
+                        pending_cue_text,
+                        is_repeat=(pending_cue == "continuation" or is_same_as_last),
+                        prev_pace_scale=last_mantra_pace_scale if is_same_as_last else 1.0,
+                    )
                 if pending_cue in ("initial", "initial_plural"):
                     active_round = pending_cue
                     pending_cue = None
+                    pending_cue_text = None
                 elif pending_cue == "continuation":
                     if is_new:
                         warnings.append(
@@ -334,10 +452,11 @@ def _apply_mantra_lint(
                         )
                     active_round = "continuation"
                     pending_cue = None
+                    pending_cue_text = None
                 else:
                     if active_round == "initial_plural":
                         pass
-                    elif active_round is not None and norm == last_mantra_norm:
+                    elif active_round is not None and is_same_as_last:
                         pass
                     else:
                         warnings.append(
@@ -347,10 +466,18 @@ def _apply_mantra_lint(
                 seen_mantras_in_section.add(norm)
                 last_mantra_text = line
                 last_mantra_norm = norm
+                last_mantra_pace_scale = active_pace_scale
             elif pending_cue is not None:
                 # Immediately follows a repetition cue, so the listener will treat it as a mantra.
                 role = "mantra"
                 norm = _norm_phrase(line)
+                is_same_as_last = norm == last_mantra_norm
+                if pending_cue_text is not None:
+                    active_pace_scale = cue_pace_scale(
+                        pending_cue_text,
+                        is_repeat=(pending_cue == "continuation" or is_same_as_last),
+                        prev_pace_scale=last_mantra_pace_scale if is_same_as_last else 1.0,
+                    )
                 warnings.append(
                     f"Output line {spoken_line_no}: line after repetition cue is not in first person ('I'/'my'): '{line}'."
                 )
@@ -360,30 +487,42 @@ def _apply_mantra_lint(
                     )
                 active_round = pending_cue
                 pending_cue = None
+                pending_cue_text = None
                 seen_mantras_in_section.add(norm)
                 last_mantra_text = line
                 last_mantra_norm = norm
+                last_mantra_pace_scale = active_pace_scale
             else:
                 role = "narrator"
                 active_round = None
         else:
             role = "narrator"
             pending_cue = None
+            pending_cue_text = None
             active_round = None
             last_mantra_text = None
             last_mantra_norm = None
+            last_mantra_pace_scale = 1.0
 
         # Emit trailing non-spoken block [i + 1 : j], normalizing or inserting pauses by role.
         if role == "mantra":
-            expected = mantra_repetition_pause(pause_target_text, current_speed)
+            if not is_standalone_repeat:
+                spoken_words = len(_WORD_RE.findall(line))
+                if spoken_words > MANTRA_MAX_WORDS:
+                    warnings.append(
+                        f"Output line {spoken_line_no}: mantra has {spoken_words} words "
+                        f"(max {MANTRA_MAX_WORDS}; shorten so it can be repeated without memorizing): '{line}'."
+                    )
+            expected = mantra_repetition_pause(pause_target_text, current_speed, pace_scale=active_pace_scale)
             words = len(_WORD_RE.findall(pause_target_text))
             spd_str = format_float(current_speed, keep_decimal=True)
             exp_str = format_float(expected)
+            pace_note = f", slower {format_float(active_pace_scale)}x" if active_pace_scale > 1.0 else ""
             if not trailing_pause_offsets:
                 out.append(f"[pause {exp_str}]")
                 fixes.append(
                     f"Output line {len(out)}: inserted mantra repetition pause [pause {exp_str}] "
-                    f"({words} word{'s' if words != 1 else ''} at speed {spd_str})."
+                    f"({words} word{'s' if words != 1 else ''} at speed {spd_str}{pace_note})."
                 )
                 for k in range(i + 1, j):
                     m_tail_spd = SPEED_RE.match(lines[k])
@@ -405,7 +544,7 @@ def _apply_mantra_lint(
                             fixes.append(
                                 f"Output line {len(out)}: normalized mantra repetition pause "
                                 f"{format_float(actual)} -> {exp_str} "
-                                f"({words} word{'s' if words != 1 else ''} at speed {spd_str})."
+                                f"({words} word{'s' if words != 1 else ''} at speed {spd_str}{pace_note})."
                             )
                         else:
                             out.append(lines[k])

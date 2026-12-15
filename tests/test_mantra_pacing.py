@@ -80,6 +80,36 @@ class TestMantraLintHelpers(unittest.TestCase):
         long_phrase = " ".join(["calm"] * 20)
         self.assertEqual(lint_mod.mantra_repetition_pause(long_phrase, 0.75), 8.0)
 
+        # Slower pace scaling always gives strictly longer windows and allows up to 10s.
+        self.assertEqual(lint_mod.mantra_repetition_pause("I rest.", 0.9, pace_scale=1.5), 3.0)
+        self.assertEqual(lint_mod.mantra_repetition_pause("I am calm.", 0.9, pace_scale=1.5), 3.5)
+        self.assertEqual(lint_mod.mantra_repetition_pause("I settle easily into a quieter mind.", 0.85, pace_scale=1.0), 4.5)
+        self.assertEqual(lint_mod.mantra_repetition_pause("I settle easily into a quieter mind.", 0.85, pace_scale=1.5), 6.5)
+        self.assertEqual(lint_mod.mantra_repetition_pause("I settle easily into a quieter mind.", 0.85, pace_scale=1.75), 7.5)
+        self.assertEqual(
+            lint_mod.mantra_repetition_pause("I let go of every thought I do not need.", 0.83, pace_scale=1.5),
+            8.5,
+        )
+        self.assertEqual(
+            lint_mod.mantra_repetition_pause("I let go of every thought I do not need.", 0.83, pace_scale=1.75),
+            10.0,
+        )
+
+    def test_cue_pace_scale_detection(self) -> None:
+        self.assertEqual(lint_mod.cue_pace_scale("Repeat after me."), 1.0)
+        self.assertEqual(lint_mod.cue_pace_scale("Repeat after me, nice and slow.", is_repeat=False), 1.0)
+        self.assertEqual(lint_mod.cue_pace_scale("Now say the words slower.", is_repeat=True), 1.5)
+        self.assertEqual(lint_mod.cue_pace_scale("Say it again, slower this time.", is_repeat=True), 1.5)
+        self.assertEqual(lint_mod.cue_pace_scale("Now say the words slowly.", is_repeat=True), 1.5)
+        self.assertEqual(lint_mod.cue_pace_scale("Again, even slower.", is_repeat=True), 1.75)
+        self.assertEqual(lint_mod.cue_pace_scale("Say it word by word.", is_repeat=True), 1.75)
+        self.assertEqual(lint_mod.cue_pace_scale("Repeat it again, drawing out each word.", is_repeat=True), 1.75)
+        # Progressive slowdown on repeated slower cues steps up, plain repeat resets to 1.0.
+        self.assertEqual(lint_mod.cue_pace_scale("Again, slower.", is_repeat=True, prev_pace_scale=1.5), 1.75)
+        self.assertEqual(lint_mod.cue_pace_scale("Again, even slower.", is_repeat=True, prev_pace_scale=1.75), 2.0)
+        self.assertEqual(lint_mod.cue_pace_scale("Say it again.", is_repeat=True, prev_pace_scale=1.5), 1.0)
+        self.assertEqual(lint_mod.cue_pace_scale("Say it again, just as slow.", is_repeat=True, prev_pace_scale=1.5), 1.5)
+
     def test_cue_and_mantra_classification(self) -> None:
         self.assertEqual(lint_mod.classify_repetition_cue("Repeat after me at your own pace."), "initial")
         self.assertEqual(lint_mod.classify_repetition_cue("As you breathe out, repeat after me."), "initial")
@@ -93,24 +123,35 @@ class TestMantraLintHelpers(unittest.TestCase):
         self.assertEqual(lint_mod.classify_repetition_cue("Good. Again."), "continuation")
         self.assertEqual(lint_mod.classify_repetition_cue("Once more, and mean it."), "continuation")
         self.assertEqual(lint_mod.classify_repetition_cue("Repeat it again, slower."), "continuation")
+        self.assertEqual(lint_mod.classify_repetition_cue("Now say the words slower."), "continuation")
+        self.assertEqual(lint_mod.classify_repetition_cue("Now say the words slower..."), "continuation")
+        self.assertEqual(lint_mod.classify_repetition_cue("Say those words slower."), "continuation")
+        self.assertEqual(lint_mod.classify_repetition_cue("Say them slower."), "continuation")
+        self.assertEqual(lint_mod.classify_repetition_cue("Repeat the words slower."), "continuation")
+        self.assertEqual(lint_mod.classify_repetition_cue("Now slower."), "continuation")
+        self.assertEqual(lint_mod.classify_repetition_cue("Even slower now."), "continuation")
 
         # Reflective commentary and framing lines must NOT be misclassified as cues.
         for commentary in (
             "Every time you come back and repeat these words, your willpower softens.",
             "When you repeat these words later today, you stay steady.",
+            "Notice how calm you feel as you say it slower.",
+            "Let your breath move slower.",
+            "Your thoughts grow slower.",
             "Look at you, right back here again.",
             "Good.",
             "Let the breath slow on its own.",
         ):
             self.assertIsNone(lint_mod.classify_repetition_cue(commentary), commentary)
 
-        # First-person mantras (even containing 'repeat' or 'say') are mantras, not cues.
+        # First-person mantras (even containing 'repeat', 'say', or 'slower') are mantras, not cues.
         for mantra in (
             "I can choose one task at a time.",
             "My mind grows calm and steady.",
             "Calm comes easily to me.",
             "I repeat peaceful thoughts easily.",
             "I say yes to steady focus.",
+            "I speak slower and stay calm.",
         ):
             self.assertIsNone(lint_mod.classify_repetition_cue(mantra), mantra)
             self.assertTrue(lint_mod.is_first_person_mantra(mantra), mantra)
@@ -176,8 +217,8 @@ class TestMantraLintHelpers(unittest.TestCase):
         # Missing cue warning on first mantra + continuation-before-new warning on second mantra
         self.assertTrue(any("without a preceding repetition cue" in w for w in warnings), warnings)
         self.assertTrue(any("preceded only by a continuation cue" in w for w in warnings), warnings)
-        # Second mantra (6 words at 0.9 -> 3.5) normalized from 4 -> 3.5
-        self.assertIn("I give this task my attention.\n[pause 3.5]\n", fixed)
+        # Second mantra (6 words at 0.9 -> 3.5 baseline, scaled 1.5x by "Say it again, slower." -> 5.5)
+        self.assertIn("I give this task my attention.\n[pause 5.5]\n", fixed)
 
     def test_plural_cue_allows_chained_mantras_and_resets_after_narrator_line(self) -> None:
         script = (
@@ -228,13 +269,77 @@ class TestMantraLintHelpers(unittest.TestCase):
         self.assertIn("Good. That is it. Say it again.\n[pause 5]\n", fixed)
         # Narrator praise keeps its short [pause 1] and is NOT treated as a mantra
         self.assertIn("Notice how much easier the words are the second time.\n[pause 1]\n", fixed)
-        # Second mantra (10 words @ 0.83 -> 6s) and both standalone repeats get [pause 6]
+        # Second mantra (10 words @ 0.83 -> 6s), slower standalone repeat gets 8.5s (1.5x), plain repeat gets 6s
         self.assertIn("I let go of every thought I do not need.\n[pause 6]\n", fixed)
-        self.assertIn("Again, slower, and mean it.\n[pause 6]\n", fixed)
+        self.assertIn("Again, slower, and mean it.\n[pause 8.5]\n", fixed)
         self.assertIn("Yes... softer already.\nSay it again.\n[pause 6]\n", fixed)
         self.assertEqual(len(fixes), 5)
+        self.assertTrue(any("slower 1.5x" in f for f in fixes), fixes)
         # Idempotent on second pass
         self.assertEqual(lint_mod.lint_script(fixed, style="mantra"), (fixed, [], [], []))
+
+    def test_slower_repeat_cues_extend_pauses_both_standalone_and_respokens(self) -> None:
+        script = (
+            "# main\n"
+            "[style: Low, velvety voice.]\n"
+            "[speed 0.85]\n"
+            "Repeat after me.\n"
+            "I settle easily into a quieter mind.\n"
+            "[pause 4.5]\n"
+            "Now say the words slower.\n"
+            "[pause 4.5]\n"
+            "Good. Even slower now.\n"
+            "[pause 4.5]\n"
+            "Now say it again, slower this time.\n"
+            "[pause 1]\n"
+            "[style: Warm whisper.]\n"
+            "I settle easily into a quieter mind.\n"
+            "[pause 4.5]\n"
+            "Now say the words slowly.\n"
+            "[pause 4.5]\n"
+            "Good. Notice how quiet your mind feels.\n"
+        )
+        fixed, fixes, warnings, errors = lint_mod.lint_script(script, style="mantra")
+        self.assertEqual((warnings, errors), ([], []))
+        # Baseline 7 words @ 0.85 -> 4.5s
+        self.assertIn("I settle easily into a quieter mind.\n[pause 4.5]\n", fixed)
+        # Standalone "Now say the words slower." -> 1.5x = 6.5s (NOT clamped to [pause 1]!)
+        self.assertIn("Now say the words slower.\n[pause 6.5]\n", fixed)
+        # Standalone "Good. Even slower now." -> 1.75x = 7.5s
+        self.assertIn("Good. Even slower now.\n[pause 7.5]\n", fixed)
+        # Pre-mantra "Now say it again, slower this time." keeps [pause 1], and the re-spoken
+        # mantra after [style: ...] steps up to 2.0x (8.5s) because prev_pace_scale was 1.75
+        self.assertIn("Now say it again, slower this time.\n[pause 1]\n[style: Warm whisper.]\nI settle easily into a quieter mind.\n[pause 8.5]\n", fixed)
+        # Anaphoric standalone "Now say the words slowly." -> 1.5x = 6.5s
+        self.assertIn("Now say the words slowly.\n[pause 6.5]\n", fixed)
+        # Idempotent on second pass
+        self.assertEqual(lint_mod.lint_script(fixed, style="mantra"), (fixed, [], [], []))
+
+    def test_mantra_max_ten_words_warning(self) -> None:
+        script = (
+            "# main\n"
+            "[style: Clear, even voice.]\n"
+            "[speed 0.85]\n"
+            "Take an easy breath and let your attention settle comfortably before we begin.\n"
+            "Repeat after me.\n"
+            "My mind grows softer, simpler, and more open to suggestion.\n"
+            "[pause 5.5]\n"
+            "Now repeat this next phrase after me.\n"
+            "I release every heavy thought that I have carried for far too long.\n"
+            "[pause 7]\n"
+            "Now say the words slower.\n"
+            "[pause 10]\n"
+        )
+        fixed, fixes, warnings, errors = lint_mod.lint_script(script, style="mantra")
+        self.assertEqual(errors, [])
+        # 13-word narrator line does NOT warn; 10-word mantra does NOT warn;
+        # 13-word mantra warns once (NOT duplicated on standalone "Now say the words slower.").
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("13 words (max 10", warnings[0])
+        self.assertIn("I release every heavy thought", warnings[0])
+        # Classic style does not emit mantra word-limit warnings.
+        _, _, classic_warnings, classic_errors = lint_mod.lint_script(script, style="classic")
+        self.assertEqual((classic_warnings, classic_errors), ([], []))
 
     def test_tags_between_cue_and_mantra_preserve_cue_and_speed(self) -> None:
         script = (
@@ -308,12 +413,15 @@ class TestMantraGenerationAndReview(unittest.TestCase):
         main_only = gen_mod.parts_directive(["main"], "mantra")
         self.assertIn("explicit repetition cue before the first mantra", main_only)
         self.assertIn("first-person", main_only)
+        self.assertIn("at most 10 words", main_only)
         self.assertIn("2.5–8s", main_only)
+        self.assertIn("repeat slower", main_only)
 
         fb = gen_mod.build_fallback_long_brief("Stay calm before speaking.", style="mantra", parts=["main"])
         for sec in fb.sections:
             self.assertNotIn("[pause 4]", sec.instructions)
             self.assertIn("cue", sec.instructions.lower())
+            self.assertIn("max 10 words", sec.instructions.lower())
 
         sec_prompt = gen_mod.build_section_user_prompt(
             brief=fb,
@@ -325,16 +433,20 @@ class TestMantraGenerationAndReview(unittest.TestCase):
             style="mantra",
         )
         self.assertIn("self-contained for the listener", sec_prompt)
+        self.assertIn("at most 10 words", sec_prompt)
         self.assertIn("no [pause 3]+ on narrator lines", sec_prompt)
 
         _, review_user = script_review.prompts("# main\nI am calm.\n[pause 2.5]\n", "mantra", ["main"], None)
         self.assertIn("Mantra checks:", review_user)
         self.assertIn("explicit repetition cue", review_user)
+        self.assertIn("10 words", review_user)
 
     def test_ui_includes_mantra_pause_guide(self) -> None:
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn("Mantra pacing:", html)
+        self.assertIn("at most 10 words", html)
         self.assertIn("1 s + 0.4 s/word ÷ speed", html)
+        self.assertIn("1.5×", html)
         self.assertIn("Line gap (0.6 s)", html)
         self.assertIn("Paragraph gap (1.2 s)", html)
 
@@ -356,11 +468,25 @@ class TestMantraAPI(unittest.TestCase):
             "[pause 2]\n"
             "I am calm.\n"
             "[pause 4]\n"
+            "Now say the words slower.\n"
+            "[pause 2.5]\n"
         )
         mantra_res = self.client.post("/api/lint", json={"script": script, "style": "mantra"}).json()
         self.assertIn("Repeat after me.\n[pause 1]\n", mantra_res["fixed_script"])
         self.assertIn("I am calm.\n[pause 2.5]\n", mantra_res["fixed_script"])
+        self.assertIn("Now say the words slower.\n[pause 3.5]\n", mantra_res["fixed_script"])
         self.assertEqual(mantra_res["warnings"], [])
+
+        long_script = (
+            "# main\n"
+            "[style: Calm voice.]\n"
+            "[speed 0.85]\n"
+            "Repeat after me.\n"
+            "I release every heavy thought that I have carried for far too long.\n"
+            "[pause 7]\n"
+        )
+        long_res = self.client.post("/api/lint", json={"script": long_script, "style": "mantra"}).json()
+        self.assertTrue(any("13 words (max 10" in w for w in long_res["warnings"]), long_res["warnings"])
 
         classic_res = self.client.post("/api/lint", json={"script": script, "style": "classic"}).json()
         self.assertEqual(classic_res["fixed_script"], script)

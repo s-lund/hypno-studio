@@ -57,7 +57,7 @@ SessionPart = Literal["induction", "main", "awakener"]
 SESSION_PARTS: tuple[SessionPart, ...] = ("induction", "main", "awakener")
 MAIN_CONTENT = {
     "classic": "deepening, core suggestions and reinforcement",
-    "mantra": "explicitly cued first-person mantras ('I'/'my') with scaled repetition pauses only after each mantra, distinct from brief second-person narrator cues and praise",
+    "mantra": "explicitly cued, concise first-person mantras ('I'/'my', max 10 words each) with scaled repetition pauses only after each mantra or standalone repeat cue, distinct from brief second-person narrator cues and praise",
     "identity": "rhythmic second-person 'you are' declarations without repetition cues",
 }
 
@@ -104,10 +104,12 @@ def parts_directive(parts: list[SessionPart], style: str) -> str:
                 "Mantra cues & pacing: precede every new mantra round and the first occurrence of every new mantra "
                 "with an explicit repetition cue ('Repeat after me...', 'Say these words...') before speaking it, "
                 "reserving 'Say it again'/'Once more' for repeats; keep repeatable mantras strictly first-person "
-                "('I'/'my') without drifting into passive body narration; rely on natural line and blank-line gaps "
-                "for narrator flow (optional 1s cue beat, 2s max for a breath or round break) and place scaled "
-                "repetition pauses (2.5–8s, roughly 1s + 0.4s per word divided by speed) only directly after "
-                "repeatable mantras."
+                "('I'/'my') and concise (4–10 words, strictly at most 10 words so they stay effortless to repeat "
+                "rather than a memorization exercise) without drifting into passive body narration; rely on natural "
+                "line and blank-line gaps for narrator flow (optional 1s cue beat, 2s max for a breath or round "
+                "break) and place scaled repetition pauses (2.5–8s, roughly 1s + 0.4s per word divided by speed; "
+                "multiply by ~1.5x when asking the listener to repeat slower, or ~1.75x for 'even slower' / "
+                "word-by-word, up to 10s) only directly after repeatable mantras or standalone repeat cues."
             )
     else:
         lines.append("Omit the main material entirely, including suggestions, mantras and identity statements.")
@@ -686,10 +688,10 @@ def build_fallback_long_brief(
 
     if norm_style == "mantra":
         core = [
-            BriefSection("mantra cycle one", 290, f"Explicitly cue the listener before introducing two core first-person mantras derived from the topic ({clean_prompt}), building smoothly from the main theme without drifting into passive body narration."),
-            BriefSection("mantra cycle two", 300, f"Explicitly cue each new first-person mantra as you offer two fresh mantras exploring another angle of ({clean_prompt}) and connect them to familiar everyday situations."),
-            BriefSection("reinforcement", 290, f"Cue each repetition round clearly as you return to the key first-person mantras of ({clean_prompt}) with deeper, steadier focus so the ideas sink in naturally."),
-            BriefSection("deep echo", 270, f"Lead the final cued mantra round bringing the central first-person phrases of ({clean_prompt}) together calmly so the mindset lingers easily afterward."),
+            BriefSection("mantra cycle one", 290, f"Explicitly cue the listener before introducing two concise first-person mantras (max 10 words each) derived from the topic ({clean_prompt}), building smoothly from the main theme without drifting into passive body narration."),
+            BriefSection("mantra cycle two", 300, f"Explicitly cue each new first-person mantra (max 10 words each) as you offer two fresh mantras exploring another angle of ({clean_prompt}) and connect them to familiar everyday situations."),
+            BriefSection("reinforcement", 290, f"Cue each repetition round clearly as you return to the key concise first-person mantras (max 10 words each) of ({clean_prompt}) with deeper, steadier focus so the ideas sink in naturally."),
+            BriefSection("deep echo", 270, f"Lead the final cued mantra round bringing the central short first-person phrases (max 10 words each) of ({clean_prompt}) together calmly so the mindset lingers easily afterward."),
         ]
     elif norm_style == "identity":
         core = [
@@ -773,9 +775,11 @@ def build_section_user_prompt(
     if style == "mantra" and section_part(section.name) == "main":
         context.append(
             "Make this mantra section self-contained for the listener: give an explicit repetition cue before "
-            "each new first-person ('I'/'my') mantra, use continuation cues ('Say it again...') only after a "
-            "mantra is introduced, and place scaled [pause 2.5]–[pause 8] repetition windows only after "
-            "repeatable mantras (no [pause 3]+ on narrator lines)."
+            "each new first-person ('I'/'my') mantra, keep every repeatable mantra to at most 10 words so it is "
+            "effortless to echo without memorizing, use continuation cues ('Say it again...', 'Now say the words "
+            "slower.') only after a mantra is introduced, and place scaled [pause 2.5]–[pause 8] repetition "
+            "windows (extended by ~1.5x–1.75x, up to [pause 10], whenever asking the listener to say the words "
+            "slower) only after repeatable mantras or standalone repeat cues (no [pause 3]+ on narrator lines)."
         )
     if section_index < total_sections - 1:
         context.append("Leave the session open. No closing or final wake-up yet.")

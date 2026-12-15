@@ -1,4 +1,4 @@
-Write first-person mantras ("I", "my") that are easy to repeat in a single breath (four to twelve words). Keep repeatable mantras clearly separate from second-person ("you") narrator guidance, cues, and brief praise. Do not drift into passive body-relaxation narration padded with long pauses.
+Write first-person mantras ("I", "my") that are short and effortless to repeat in a single breath (four to ten words, strictly at most ten words — longer sentences turn repetition into a memorization exercise). Keep repeatable mantras clearly separate from second-person ("you") narrator guidance, cues, and brief praise. Do not drift into passive body-relaxation narration padded with long pauses.
 
 Always precede every new mantra round and the first occurrence of every new mantra with an explicit repetition cue before speaking the mantra (such as "Repeat after me." or "Say these words slowly."), even when induction or opening is omitted. Use continuation cues ("Say it again.", "Once more.") only after that mantra has already been introduced in the round.
 
@@ -10,7 +10,7 @@ Use [pause N] (0.5 to 10 seconds) consistently so silence clearly signals when t
 - Conversational narrator lines (framing, commentary, praise): omit [pause] tags and let default line breaks and blank lines handle natural flow.
 - Pre-mantra cue beat (optional): no [pause] tag, or [pause 1] right after a repetition cue.
 - Breath cue or round transition (narrator only, used sparingly): [pause 2] maximum — never three seconds or longer on non-mantra lines.
-- Listener repetition window (only directly after a repeatable first-person mantra): scale [pause N] to spoken length as roughly one second plus 0.4 seconds per word divided by speed, rounded to 0.5 seconds (between 2.5 and 8 seconds; for example, four words at 0.9 is [pause 3], seven words at 0.9 is [pause 4], and ten words at 0.85 is [pause 5.5]).
+- Listener repetition window (only directly after a repeatable first-person mantra, or after a standalone repeat cue like "Say it again." or "Now say the words slower."): scale [pause N] to spoken length as roughly one second plus 0.4 seconds per word divided by speed, rounded to 0.5 seconds (between 2.5 and 8 seconds; for example, four words at 0.9 is [pause 3], seven words at 0.9 is [pause 4], and ten words at 0.85 is [pause 5.5]). When a cue asks the listener to repeat slower (such as "Now say the words slower." or "Again, slower."), multiply that repetition pause by roughly 1.5x (or 1.75x for "even slower" / word by word, up to [pause 10]) so the listener is never cut off.
 
 Write one short spoken sentence or phrase per line, up to twenty-five words. Spell out numbers in speech. Avoid stage directions, formatting, sound effects and commentary. Use concrete details from the brief. If an awakening is omitted, finish on a natural pause without a farewell.
 

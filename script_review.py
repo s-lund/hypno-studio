@@ -65,9 +65,11 @@ def prompts(script: str, style: str, parts: list[generate.SessionPart],
         user += (
             "Mantra checks: ensure every new mantra round and first occurrence of a mantra is preceded by "
             "an explicit repetition cue before it is spoken (use 'again'/'once more' only after the mantra "
-            "was introduced); keep repeatable mantras strictly first-person ('I'/'my') and distinct from "
-            "second-person narrator guidance; flag passive body-relaxation narration that drifts away from "
-            "mantra practice or narrator lines paired with repetition-length silences.\n"
+            "was introduced); keep repeatable mantras strictly first-person ('I'/'my'), concise (at most "
+            "10 words each — flag any repeatable mantra longer than 10 words and shorten it so it is easy "
+            "to echo without memorizing), and distinct from second-person narrator guidance; flag passive "
+            "body-relaxation narration that drifts away from mantra practice or narrator lines paired with "
+            "repetition-length silences.\n"
         )
     user += f"\nScript:\n{numbered}\n\n"
     if regenerate:
