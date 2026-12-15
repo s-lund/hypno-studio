@@ -18,7 +18,47 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
   const again = () => start.click();
   const checkDraft = preferences.watch(draft, again);
   const checkDirections = preferences.watch(directions);
-  field("preferences").onclick = () => preferences.open("", undefined, result ? again : null);
+  const prefBtn = field("preferences");
+  const prefCount = field("preferences-count");
+  const prefNotice = field("pref-notice");
+  const prefNoticeText = field("pref-notice-text");
+  const prefManage = field("pref-manage");
+  let prefNoticeTimer = null;
+  let prefPulseTimer = null;
+  let lastSavedRuleId = null;
+
+  function clearPrefNotice() {
+    clearTimeout(prefNoticeTimer);
+    prefNoticeTimer = null;
+    lastSavedRuleId = null;
+    prefNotice?.classList.add("hidden");
+  }
+
+  preferences.subscribe?.(summary => {
+    if (prefCount) prefCount.textContent = summary.pillText;
+  });
+  preferences.onSave?.(({ text, ruleId }) => {
+    if (!dialog.open) return false;
+    lastSavedRuleId = ruleId;
+    if (prefNoticeText) prefNoticeText.textContent = text;
+    prefNotice?.classList.remove("hidden");
+    clearTimeout(prefNoticeTimer);
+    prefNoticeTimer = setTimeout(clearPrefNotice, 8000);
+    prefBtn?.classList.add("synced");
+    clearTimeout(prefPulseTimer);
+    prefPulseTimer = setTimeout(() => prefBtn?.classList.remove("synced"), 1500);
+    return true;
+  });
+  prefBtn.onclick = () => {
+    clearPrefNotice();
+    preferences.openLibrary ? preferences.openLibrary(null, result ? again : null) : preferences.open("", undefined, result ? again : null);
+  };
+  prefManage?.addEventListener("click", () => {
+    const id = lastSavedRuleId;
+    clearPrefNotice();
+    preferences.openLibrary(id, result ? again : null);
+  });
+  dialog.addEventListener("close", clearPrefNotice);
   const segmenter = new Intl.Segmenter(undefined, {granularity: "sentence"});
   const ranges = {light: [4, 6], balanced: [8, 12], creative: [15, 20], unlimited: null};
   let session;
@@ -132,6 +172,7 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion }) {
   return function open(options) {
     session = options;
     result = null;
+    clearPrefNotice();
     field("title").textContent = session.develop ? "Develop prompt" : "Revise script";
     field("label").textContent = session.develop ? "Which direction should it take? (optional)" : "What should change?";
     use.textContent = session.develop ? "Use prompt" : "Use script";

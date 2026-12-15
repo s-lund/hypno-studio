@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=17" />
+  <link rel="stylesheet" href="/static/styles.css?v=18" />
 </head>
 <body>
   <header class="topbar">
@@ -144,8 +144,13 @@
           <button class="text-btn" id="develop-options" disabled>Start with directions…</button>
           <button class="text-btn hidden" id="restore-prompt">Restore prompt</button>
         </div>
-        <button class="row preferences-link" id="preferences-open">
-          <span>My preferences</span><small id="preferences-count">Local</small>
+        <button type="button" class="preferences-bar" id="preferences-open">
+          <span class="preferences-bar-head">
+            <span class="preferences-tag">My preferences</span>
+            <span id="preferences-count" class="preferences-summary">Local</span>
+            <span class="preferences-manage">Manage</span>
+          </span>
+          <span class="preferences-role">Always-on Avoid, Prefer, and Include rules saved locally on this computer.</span>
         </button>
       </div>
       <details id="writing-options">
@@ -679,8 +684,15 @@
         <textarea id="writing-draft" placeholder="Your draft will appear here. You can edit it before using it." readonly></textarea>
       </div>
     </div>
-    <div class="row develop-tools">
-      <button class="text-btn" id="writing-preferences">My preferences</button>
+    <div class="row develop-tools writing-pref-row">
+      <button type="button" class="btn preferences-pill" id="writing-preferences">
+        <span>My preferences</span>
+        <small id="writing-preferences-count"></small>
+      </button>
+      <div id="writing-pref-notice" class="pref-notice hidden" role="status" aria-live="polite">
+        <span id="writing-pref-notice-text"></span>
+        <button type="button" class="text-btn" id="writing-pref-manage">Manage</button>
+      </div>
       <select class="compact" id="writing-expansion" aria-label="Freeform expansion"></select>
     </div>
     <div class="field">
@@ -696,13 +708,38 @@
     </div>
   </dialog>
   <dialog id="preferences-dialog" aria-labelledby="preferences-title">
-    <div class="row">
+    <div class="row preferences-head">
       <h2 id="preferences-title">My preferences</h2>
-      <button class="btn" id="preferences-close">Close</button>
+      <div class="row preferences-head-actions">
+        <button type="button" class="text-btn hidden" id="preferences-view-all">View all</button>
+        <button type="button" class="btn" id="preferences-close">Close</button>
+      </div>
     </div>
-    <p class="hint">Global preferences stay in your local user profile. Tab preferences and pauses clear on refresh.</p>
-    <div id="preferences-library" class="field">
-      <button class="btn writing-action" id="preferences-add">+ Add preference</button>
+    <p class="hint" id="preferences-subtitle">All-session rules stay in your local user profile on this computer. This-tab rules and pauses clear on refresh.</p>
+    <div id="preferences-library" class="preferences-library">
+      <div class="row preferences-toolbar">
+        <input type="search" id="preferences-search" class="grow" placeholder="Find a preference…" aria-label="Find a preference" />
+        <button type="button" class="btn writing-action" id="preferences-add">+ Add preference</button>
+      </div>
+      <div class="row preferences-filters" id="preferences-filters">
+        <div class="segmented preferences-kind-filter" id="preferences-kind-filter" role="group" aria-label="Filter by rule type">
+          <button type="button" data-pref-kind="all" aria-pressed="true">All</button>
+          <button type="button" data-pref-kind="avoid" aria-pressed="false">Never</button>
+          <button type="button" data-pref-kind="prefer" aria-pressed="false">Prefer</button>
+          <button type="button" data-pref-kind="include" aria-pressed="false">Include</button>
+        </div>
+        <select id="preferences-state-filter" class="compact" aria-label="Filter by scope or status">
+          <option value="all">All scopes &amp; states</option>
+          <option value="active">Active only</option>
+          <option value="global">All sessions</option>
+          <option value="tab">This tab only</option>
+          <option value="inactive">Paused or off</option>
+        </select>
+      </div>
+      <div class="row preferences-summary-bar" id="preferences-summary-bar">
+        <small id="preferences-summary-text"></small>
+        <button type="button" class="text-btn hidden" id="preferences-resume-all">Resume all paused</button>
+      </div>
       <div id="preferences-list"></div>
     </div>
     <form class="field hidden" id="preferences-form" autocomplete="off">
@@ -727,7 +764,10 @@
           <option value="exact">Exact wording</option>
         </select>
       </label>
-      <label for="preferences-text" id="preferences-label">Idea to avoid</label>
+      <div class="row">
+        <label for="preferences-text" id="preferences-label">Idea to avoid</label>
+        <small id="preferences-chars" class="preferences-chars">0 / 400</small>
+      </div>
       <textarea id="preferences-text" rows="3" maxlength="400" required spellcheck="false"></textarea>
       <p class="hint" id="preferences-help"></p>
       <div class="row">
@@ -779,10 +819,10 @@
   <script src="/static/audio-layers.js?v=1"></script>
   <script src="/static/review.js?v=11"></script>
   <script src="/static/builder.js?v=2"></script>
-  <script src="/static/preferences.js?v=1"></script>
-  <script src="/static/writing.js?v=3"></script>
+  <script src="/static/preferences.js?v=2"></script>
+  <script src="/static/writing.js?v=4"></script>
   <script src="/static/script-review.js?v=1"></script>
   <script src="/static/templates.js?v=2"></script>
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

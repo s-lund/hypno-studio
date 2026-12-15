@@ -189,11 +189,26 @@
   });
 
   let toastTimer = null;
-  function showToast(msg, kind = "ok") {
-    els.toast.textContent = msg;
+  function showToast(msg, kind = "ok", action = null) {
+    els.toast.replaceChildren();
+    const text = document.createElement("span");
+    text.textContent = msg;
+    els.toast.append(text);
+    if (action?.label && action?.onClick) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "text-btn toast-action";
+      btn.textContent = action.label;
+      btn.onclick = () => {
+        clearTimeout(toastTimer);
+        els.toast.classList.add("hidden");
+        action.onClick();
+      };
+      els.toast.append(btn);
+    }
     els.toast.className = `toast ${kind}`;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 4000);
+    toastTimer = setTimeout(() => els.toast.classList.add("hidden"), action ? 6500 : 4000);
   }
 
   async function apiFetch(url, options = {}) {
@@ -218,7 +233,14 @@
     return data;
   }
 
-  const preferences = createPreferences(apiFetch);
+  const preferences = createPreferences(apiFetch, {
+    onSaved({ text, ruleId }) {
+      showToast(text + ".", "ok", {
+        label: "Manage",
+        onClick: () => preferences.openLibrary(ruleId),
+      });
+    },
+  });
   const checkPrompt = preferences.watch(els.promptInput);
   const checkScript = preferences.watch(els.scriptInput);
   const expansion = document.getElementById("expansion");
