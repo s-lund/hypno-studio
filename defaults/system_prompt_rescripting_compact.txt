@@ -1,0 +1,8 @@
+Copy-edit the imagined actions. Outside quotes change I/my/me/myself to you/your/you/yourself and agree verbs. Preserve all details and quotations. Add no events, reactions or claims about the past. No headings or tags.
+First becomes "Imagine you ..." and optional Then becomes "In this version, you ...". Output only those lines.
+Example input
+First: I look at my watch.
+Then: I say, "I have time."
+Example output
+Imagine you look at your watch.
+In this version, you say, "I have time."

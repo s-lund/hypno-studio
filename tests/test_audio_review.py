@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 import app
 import audio_review
 import render
+import rescripting
 import speech_worker
 import vocal_echo
 
@@ -173,6 +174,19 @@ class ReviewWorkflow(unittest.TestCase):
         return self.run_job("/api/render", script=(
             "[voice ryan]\n[style: Gently.]\n[speed 0.9]\nClouds.\n[pause 2]\nClouds.\n\nBlue sky."
         ), output_dir=str(self.root), filename="test", review="quick", auto_lint=False)
+
+    def test_rescripting_jumps_follow_actual_mix_with_and_without_saved_review(self):
+        plan = rescripting.Plan(feeling="urgency", first="I pause.")
+        script, _ = rescripting.compose(plan, ["main"], "Imagine you pause.")
+        plain = self.run_job("/api/render", script=script, output_dir=str(self.root), filename="plain", review="off")
+        reviewed = self.run_job("/api/render", script=script, output_dir=str(self.root), filename="review", review="quick")
+        review = reviewed["review"]
+        expected = {key: next(row["start_s"] for row in review["lines"] if row["text"].startswith(prefix))
+                    for key, prefix in (("imagine", "Imagine you"), ("return", "Let the exercise"))}
+        self.assertEqual(plain["playback"], expected)
+        self.assertEqual(reviewed["playback"], expected)
+        reopened = self.client.get("/api/reviews/" + review["id"]).json()
+        self.assertEqual(reopened["playback"], expected)
 
     def test_session_preserves_selected_takes_and_independent_dry_recordings(self):
         review = self.initial()["review"]

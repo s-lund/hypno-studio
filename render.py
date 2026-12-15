@@ -1318,6 +1318,7 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
         help="Print per-chunk duration and speed table after rendering",
     )
     parser.add_argument("--review-plan", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--timing-output", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--cache-only", action="store_true", help="Mix existing audio without starting CUDA")
     args = parser.parse_args(argv)
 
@@ -1384,6 +1385,9 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
         )
         if args.review_plan:
             args.review_plan.with_suffix(".result.json").write_text(json.dumps(summary), encoding="utf-8")
+        if args.timing_output:
+            times = [{"line_no": c["line_no"], "start_s": c["start_s"]} for c in summary["chunks"]]
+            args.timing_output.write_text(json.dumps(times), encoding="utf-8")
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

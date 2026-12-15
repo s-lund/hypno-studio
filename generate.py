@@ -11,14 +11,17 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import requests
+
+import rescripting
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 PROMPTS_DIR = PROJECT_ROOT / "prompts"
 DEFAULTS_DIR = PROJECT_ROOT / "defaults"
-SESSION_STYLES = ("classic", "mantra", "identity")
+SessionStyle = Literal["classic", "mantra", "identity", "rescripting"]
+SESSION_STYLES = get_args(SessionStyle)
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 
 LENGTH_PRESETS: dict[str, dict[str, Any]] = {
@@ -100,6 +103,13 @@ def section_part(name: str) -> SessionPart:
 
 def parts_directive(parts: list[SessionPart], style: str) -> str:
     lines = ["Session parts in order (include only these): " + ", ".join(parts) + "."]
+    if style == "rescripting":
+        return "\n".join(lines + [
+            "Rescripting keeps the original cue separate from an explicitly imagined response. "
+            "Respect the listener's choice to skip, deliberate silence, reminders of the present and "
+            "a return to the room even for Main alone. Preserve the cue and quoted words exactly. "
+            "Never suggest new facts, hidden memories, stronger recall or a guaranteed change."
+        ])
     if parts == ["main"]:
         lines.append("Seamless chain mode. Omit the intro and outro.")
     if "induction" in parts:
@@ -237,6 +247,8 @@ _STYLE_ALIASES: dict[str, str] = {
     "mantra and affirmations": "mantra",
     "identity": "identity",
     "identity imprint": "identity",
+    "rescripting": "rescripting",
+    "imagery rescripting": "rescripting",
 }
 _STYLE_META_RE = re.compile(r"^\s*[-*]?\s*(?:session\s+)?style\s*[:=]\s*(.+?)\s*$", re.IGNORECASE)
 
@@ -622,6 +634,8 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
                               parts: list[SessionPart] | None = None,
                               expansion: Expansion = "balanced") -> tuple[str, str]:
     """Develop notes for the writer, keeping script generation a separate decision."""
+    if style == "rescripting":
+        raise ValueError("Develop only the imagined actions with rescripting.draft_actions.")
     system = (
         "You are a creative editor planning a narrated session for one speaker. "
         "Return only a standalone writing prompt for a scriptwriter, in the language of the notes. "
@@ -721,6 +735,8 @@ def build_freeform_user_prompt(
     """Wrap a freeform prompt with the desired length and session structure."""
     key, preset = resolve_length_preset(length=length_key)
     norm_style = style.strip().lower() if style else "classic"
+    if norm_style == "rescripting":
+        raise ValueError("Use the structured Rescripting fields instead of a freeform prompt.")
 
     lines = [
         strip_brief_metadata(prompt),
@@ -906,6 +922,8 @@ def build_fallback_long_brief(
         key, preset = "long", LENGTH_PRESETS["long"]
     target_total = int(preset["target_words"])
     norm_style = style.strip().lower() if style else "classic"
+    if norm_style == "rescripting":
+        raise ValueError("Rescripting uses timed pauses and a single pass through the cue.")
     clean_prompt = strip_brief_metadata(prompt)
     selected = resolve_parts(parts, no_intro_outro)
 
@@ -1150,10 +1168,28 @@ def generate_script(
         not math.isfinite(temperature) or not (TEMPERATURE_MIN <= temperature <= TEMPERATURE_MAX)
     ):
         raise ValueError(f"Temperature must be between {TEMPERATURE_MIN:g} and {TEMPERATURE_MAX:g}.")
-    parsed_brief = parse_brief(brief_path)
-    effective_style = style or parsed_brief.style or "classic"
+    effective_style = style or parse_brief_style(brief_path) or "classic"
     prompt_path = resolve_prompt_path(style=effective_style, use_compact_prompt=use_compact_prompt)
     system_prompt = prompt_path.read_text(encoding="utf-8").strip()
+    if effective_style == "rescripting":
+        selected = resolve_parts(parts, no_intro_outro)
+        if only_sections:
+            selected = resolve_parts([p for p in selected if p in only_sections])
+        plan = rescripting.parse(brief_path.read_text(encoding="utf-8"), main="main" in selected)
+        draft = ""
+        if "main" in selected:
+            wait_for_server(base_url, timeout_s=server_timeout)
+            draft, _, _ = stream_section(base_url, system_prompt, plan.model_input(), 256,
+                                         enable_thinking, temperature=0.3 if temperature is None else temperature)
+        script, warning = rescripting.compose(plan, selected, draft)
+        if warning:
+            print(warning, file=sys.stderr)
+        if echo_stream:
+            print(script)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(script, encoding="utf-8")
+        return output_path
+    parsed_brief = parse_brief(brief_path)
     brief = apply_brief_options(parsed_brief, length_key=length, no_intro_outro=no_intro_outro, parts=parts)
 
     selected_sections = brief.sections
@@ -1264,7 +1300,7 @@ def main() -> int:
         "--style",
         choices=list(SESSION_STYLES),
         default=None,
-        help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements). Defaults to the brief's Session style header, or classic.",
+        help="Session style. Defaults to the brief's Session style header, or classic. Rescripting uses the meeting_pause.md fields.",
     )
     parser.add_argument(
         "--length",

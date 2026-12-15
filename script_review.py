@@ -61,6 +61,9 @@ def prompts(script: str, style: str, parts: list[generate.SessionPart],
             regenerate: Suggestion | None) -> tuple[str, str]:
     numbered = "\n".join(f"{n}: {line.strip()}" for n, line in enumerate(script.split("\n"), 1))
     user = f"Intended style: {style}\n{generate.parts_directive(parts, style)}\n"
+    if style == "rescripting":
+        user += ("Only the imagined response is shown. Preserve 'Imagine' and 'In this version', "
+                 "the supplied actions and quotes. Ignore missing surrounding passages.\n")
     if style == "mantra":
         user += (
             "Mantra checks: ensure every new mantra round and first occurrence of a mantra is preceded by "

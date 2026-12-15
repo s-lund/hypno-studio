@@ -117,6 +117,19 @@ select { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; padding
 select.compact { width: auto; max-width: 52%; color: #c7c9d8; background: var(--soft); height: 30px; font-size: 12px; }
 textarea { resize: vertical; min-height: 120px; padding: 13px; line-height: 1.65; }
 #prompt-input { flex: 1 0 136px; }
+.write { container-type: inline-size; }
+#style-grid button { flex: 1 1 auto; }
+@container (max-width: 310px) {
+  #style-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+#rescripting { gap: 7px; }
+#rescripting label:not(:first-child) { margin-top: 3px; }
+#rescripting .pair { grid-template-columns: 1fr 1fr; gap: 18px; }
+#rescripting output { float: right; font-variant-numeric: tabular-nums; }
+#rs-cue { color: var(--mint); }
+#rs-playback .row, #rescripting .row { flex-wrap: wrap; }
+#rs-playback button { flex-grow: 1; }
+#rs-playback #rs-return { color: var(--mint); }
 textarea::placeholder, input::placeholder { opacity: 1; color: #9297ab; }
 select:hover:enabled, input:hover:enabled, textarea:hover { border-color: #565a6d; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

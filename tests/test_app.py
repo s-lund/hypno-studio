@@ -40,7 +40,8 @@ def parse_sse_events(raw_text: str) -> list[tuple[str, dict]]:
 
 class TestHelpers(unittest.TestCase):
     def test_all_session_part_combinations(self):
-        for style in gen_mod.SESSION_STYLES:
+        # Styles that use the word-count planner. Rescripting has its own timed part tests.
+        for style in gen_mod.MAIN_CONTENT:
             for count in range(1, 4):
                 for combination in combinations(gen_mod.SESSION_PARTS, count):
                     with self.subTest(style=style, parts=combination):
@@ -135,6 +136,11 @@ class TestHelpers(unittest.TestCase):
                         path = gen_mod.resolve_prompt_path(style, compact)
                         self.assertEqual(path.parent, ROOT / "defaults")
                         text = path.read_text(encoding="utf-8")
+                        if style == "rescripting":
+                            self.assertIn("Imagine you", text)
+                            self.assertIn("In this version,", text)
+                            self.assertNotIn("[pause", text)
+                            continue
                         self.assertIn("[style:", text)
                         self.assertIn("[speed", text)
                         self.assertIn("[pause", text)
@@ -282,7 +288,7 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(gen_mod.apply_brief_options(fallback_h2, length_key="short").style, "identity")
 
         # Fallback long brief and prompt builders stay free of TTS tag mechanics and strip stale style headers
-        for style in gen_mod.SESSION_STYLES:
+        for style in gen_mod.MAIN_CONTENT:
             fb = gen_mod.build_fallback_long_brief("Session style: mantra\nCalm morning.", style=style)
             self.assertEqual(fb.style, style)
             self.assertNotIn("Session style:", fb.overall_notes)
@@ -402,7 +408,7 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(data["default_voice"], "serena")
         self.assertEqual(data["default_style"], "classic")
         style_ids = [s["id"] for s in data["session_styles"]]
-        self.assertEqual(style_ids, ["classic", "mantra", "identity"])
+        self.assertEqual(style_ids, list(gen_mod.SESSION_STYLES))
         self.assertEqual([m["id"] for m in data["llms"]], ["gemma4", "qwen4"])
         voices = {m["id"]: [v["id"] for v in m["voices"]] for m in data["tts_models"]}
         self.assertEqual(set(voices["qwen3"]), lint_mod.VALID_SPEAKERS)
@@ -920,6 +926,7 @@ class TestAppAPI(unittest.TestCase):
         )
         self.assertEqual(set(proc.stdout.decode().rstrip("\0").split("\0")), set(must_ignore))
         must_track = [
+            "examples/meeting_pause.md",
             "examples/morning_pause.md",
             "examples/daily_focus.md",
             "examples/voice_check.txt",

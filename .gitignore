@@ -41,6 +41,9 @@ prompts/
 !/defaults/system_prompt_mantra_compact.txt
 !/defaults/system_prompt_identity.txt
 !/defaults/system_prompt_identity_compact.txt
+!/defaults/system_prompt_rescripting.txt
+!/defaults/system_prompt_rescripting_compact.txt
+!/examples/meeting_pause.md
 !/examples/morning_pause.md
 !/examples/daily_focus.md
 !/examples/voice_check.txt

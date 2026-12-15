@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=23" />
+  <link rel="stylesheet" href="/static/styles.css?v=24" />
 </head>
 <body>
   <header class="topbar">
@@ -93,7 +93,7 @@
         </div>
       </div>
 
-      <div class="pair">
+      <div class="pair" id="length-format">
         <label>Length
           <select id="max-tokens">
             <option value="1536">Short · 2–3 min</option>
@@ -130,6 +130,37 @@
           <button type="button" id="discard-template-btn" class="text-btn hidden" title="Discard unsaved edits in the prompt editor">Discard</button>
         </div>
         <p id="template-hint" class="hint hidden"></p>
+        <div id="rescripting" class="field hidden">
+          <div class="row"><label for="rs-event">Original experience</label><small>Event, feeling or both</small></div>
+          <input id="rs-event" type="text" autocomplete="off" placeholder="losing your train of thought in a meeting" />
+          <label for="rs-feeling">Feeling</label>
+          <input id="rs-feeling" type="text" autocomplete="off" placeholder="embarrassment" />
+          <p class="hint" id="rs-cue" aria-live="polite"></p>
+          <label for="rs-need">What would have helped? <small>Optional</small></label>
+          <input id="rs-need" type="text" autocomplete="off" placeholder="time to collect your thoughts" />
+          <label for="rs-first">What would you like to imagine?</label>
+          <input id="rs-first" type="text" autocomplete="off" placeholder="I take a breath and glance at my notes." />
+          <label for="rs-then">What happens next? <small>Optional</small></label>
+          <input id="rs-then" type="text" autocomplete="off" placeholder='I say, "Let me start that sentence again."' />
+          <p class="hint">Write actions in the first person. Develop response can suggest actions from a need. Check the imagined version before recording.</p>
+          <div class="row"><label>Space between lines</label>
+            <button type="button" class="text-btn" id="rs-apply" disabled>Apply pauses to script</button>
+          </div>
+          <div class="segmented" role="group" aria-label="Rescripting pace" id="rs-pace">
+            <button type="button" data-pace="3,4">Brisk</button>
+            <button type="button" data-pace="5,6">Balanced</button>
+            <button type="button" data-pace="6,8">Spacious</button>
+          </div>
+          <div class="pair">
+            <label>Recall <output for="rs-recall" id="rs-recall-out"></output>
+              <input id="rs-recall" type="range" min="1" max="10" value="6" />
+            </label>
+            <label>Settling <output for="rs-settle" id="rs-settle-out"></output>
+              <input id="rs-settle" type="range" min="1" max="10" value="8" />
+            </label>
+          </div>
+          <p class="hint">Each pause follows a spoken line. Use a short label for privacy. Saved prompts, scripts, reviews and audio can retain your words locally.</p>
+        </div>
         <textarea id="prompt-input" rows="6" placeholder="Describe the session you want to create."></textarea>
         <div class="row develop-tools">
           <button class="btn writing-action" id="develop-prompt" disabled>Develop prompt</button>
@@ -251,6 +282,7 @@
           <p><strong>Mantra pacing:</strong> Keep repeatable first-person mantras to at most 10 words. Narrator framing, cues, and praise rely on natural line/blank-line gaps (optional <code>[pause 1]</code> after a cue, max <code>[pause 2]</code> for a breath or round break). Longer pauses (<code>[pause 2.5]</code>–<code>[pause 8]</code>) follow repeatable first-person mantras (or standalone “Say it again.” / “Now say the words slower.” repeats), scaled as <code>1 s + 0.4 s/word ÷ speed</code> (rounded to 0.5 s; multiplied by <code>1.5×</code> for slower cues or <code>1.75×</code> for “even slower” / word-by-word, up to <code>[pause 10]</code>).</p>
           <p><code>[speed 0.9]</code> Set tempo from 0.6 to 1 without shifting pitch.</p>
           <p><code># Section</code> Mark a section without reading its name aloud.</p>
+          <p>In Rescripting, keep the section headings. <strong>Apply pauses to script</strong> changes the timing in the heading and the corresponding pause tags. <strong>Check &amp; fix</strong> restores those pauses from the heading.</p>
           <p data-qwen-only><code>[style: Speak softly.]</code> Direct Qwen’s delivery.</p>
           <p data-qwen-only><code id="voice-example">[voice serena]</code> Choose a speaker in Voice &amp; export, then use + Voice to switch speakers here.</p>
         </div>
@@ -464,6 +496,14 @@
         <p id="audio-path" class="hint"></p>
         <button id="open-review" class="btn hidden"></button>
         <audio id="audio-player" controls preload="metadata"></audio>
+        <div id="rs-playback" class="field hidden">
+          <div class="row">
+            <button class="btn" type="button" id="rs-wait">More time</button>
+            <button class="btn" type="button" id="rs-skip">Imagine</button>
+            <button class="btn" type="button" id="rs-return">Return to room</button>
+          </div>
+          <p class="hint">More time pauses this player. Exported audio keeps fixed pauses.</p>
+        </div>
         <button id="revise-mix" class="btn writing-action" disabled>Revise script from this mix</button>
         <div class="row">
           <button id="open-folder-btn" class="btn grow">Show in Explorer</button>
@@ -904,9 +944,10 @@
   <script src="/static/builder.js?v=3"></script>
   <script src="/static/preferences.js?v=3"></script>
   <script src="/static/temperature.js?v=1"></script>
-  <script src="/static/writing.js?v=6"></script>
+  <script src="/static/writing.js?v=7"></script>
   <script src="/static/script-review.js?v=1"></script>
-  <script src="/static/templates.js?v=2"></script>
-  <script src="/static/app.js?v=24"></script>
+  <script src="/static/rescripting.js?v=1"></script>
+  <script src="/static/templates.js?v=3"></script>
+  <script src="/static/app.js?v=25"></script>
 </body>
 </html>

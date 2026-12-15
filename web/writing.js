@@ -159,6 +159,12 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion, temp
     const selected = session.sources[source.selectedIndex];
     field("original").value = selected.script || selected.original.prompt;
     field("original").scrollTop = 0;
+    if (session.rescripting) {
+      field("context").textContent = session.context + " · Imagined response only";
+      directions.placeholder = "For example, give me words to ask for a moment to think.";
+      status("Only the imagined response will change. Review the draft before using it.");
+      return;
+    }
     field("context").textContent = session.context + " · " +
       (selected.script ? "Keep the script’s length unless directed otherwise" : session.length);
     directions.placeholder = session.develop
@@ -227,7 +233,9 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion, temp
     session = options;
     result = null;
     clearPrefNotice();
-    field("title").textContent = session.develop ? "Develop prompt" : "Revise script";
+    field("title").textContent = session.rescripting
+      ? session.develop ? "Develop response" : "Revise imagined response"
+      : session.develop ? "Develop prompt" : "Revise script";
     field("label").textContent = session.develop ? "Which direction should it take? (optional)" : "What should change?";
     use.textContent = session.develop ? "Use prompt" : "Use script";
     source.replaceChildren(...session.sources.map(item => new Option(item.label)));

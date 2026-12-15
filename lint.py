@@ -12,6 +12,7 @@ from typing import Literal
 from num2words import num2words
 
 from model_catalog import QWEN_VOICES
+import rescripting
 
 DEFAULT_STYLE = "[style: Speak softly and slowly, calm and soothing.]"
 DEFAULT_SPEED = "[speed 0.9]"
@@ -950,6 +951,8 @@ def lint_script(
 
     if style and style.strip().lower() == "mantra" and not errors:
         final_lines = _apply_mantra_lint(final_lines, fixes, warnings)
+    if not errors and (style is None or style.strip().lower() == "rescripting"):
+        rescripting.repair_pauses(final_lines, fixes, warnings)
 
     fixed_content = "\n".join(final_lines) + ("\n" if final_lines else "")
     return fixed_content, fixes, warnings, errors
@@ -974,7 +977,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--style",
-        choices=["classic", "mantra", "identity"],
+        choices=["classic", "mantra", "identity", "rescripting"],
         default=None,
         help="Optional session style for style-aware checks (e.g. mantra cue and pause rules)",
     )

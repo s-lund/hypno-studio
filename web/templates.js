@@ -19,7 +19,7 @@ function normalizePromptText(text) {
 }
 
 function briefOptionLabel(item) {
-  const styleMap = { classic: "Trance", mantra: "Mantra", identity: "Identity" };
+  const styleMap = { classic: "Trance", mantra: "Mantra", identity: "Identity", rescripting: "Rescripting" };
   const styleTag = item.style && styleMap[item.style] ? ` · ${styleMap[item.style]}` : "";
   const suffix = item.source === "override"
     ? "Edited"
@@ -30,7 +30,7 @@ function briefOptionLabel(item) {
 }
 
 function savedPromptOptionLabel(item) {
-  const styleMap = { classic: "Classic", mantra: "Mantra", identity: "Identity" };
+  const styleMap = { classic: "Classic", mantra: "Mantra", identity: "Identity", rescripting: "Rescripting" };
   const styleTag = styleMap[item.style] || "Classic";
   const parts = Array.isArray(item.parts) && item.parts.length ? item.parts.join(" + ") : "main";
   return `${item.name} · ${styleTag} · ${parts}`;
@@ -104,6 +104,7 @@ function isTemplateDirty(activeTemplate, currentState) {
 function briefStarterTemplate(name = "", style = "") {
   const raw = String(name || "").replace(/\.md$/i, "").replace(/[_-]+/g, " ").trim();
   const title = raw ? raw.replace(/\b\w/g, (ch) => ch.toUpperCase()) : "New Session";
+  if (style === "rescripting") return "# Session Brief: " + title + "\n" + rescriptingPrompt({});
   const normStyle = ["classic", "mantra", "identity"].includes(style) ? style : "";
   const header = normStyle
     ? [`# Session Brief: ${title}`, `Session style: ${normStyle}`]

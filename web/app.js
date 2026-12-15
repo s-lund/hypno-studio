@@ -294,6 +294,7 @@
   });
   const checkPrompt = preferences.watch(els.promptInput);
   const checkScript = preferences.watch(els.scriptInput);
+  const rescripting = createRescripting(els, showToast);
   const expansion = document.getElementById("expansion");
   const developOptions = document.getElementById("develop-options");
   try {
@@ -493,6 +494,7 @@
   }
 
   function updateScriptStatsLocal() {
+    rescripting.updateApply(state.busy);
     if (!state.busy) checkScript();
     checkSessionChanges();
     const text = els.scriptInput.value || "";
@@ -623,6 +625,7 @@
     const llm = state.llms.find(m => m.id === els.llm.value);
     const engine = selectedEngine();
     const waiting = state.busy || state.loadingSample || state.savingDefault || state.savingTake || state.openingReview;
+    rescripting.updateApply(waiting);
     speechReview.lock(waiting);
     editReview.disabled = waiting;
     updateButton.disabled = waiting || !readyUpdate;
@@ -959,8 +962,9 @@
   }
 
   function updatePromptDirty() {
+    rescripting.sync(state.selectedStyle);
     checkPrompt();
-    expansion.classList.toggle("hidden", els.promptMode.value === "brief");
+    expansion.classList.toggle("hidden", state.selectedStyle === "rescripting" || els.promptMode.value === "brief");
     const active = state.activeTemplate;
     const dirty = isTemplateDirty(active, getCurrentPromptState());
     els.promptDirty.classList.toggle("hidden", !dirty);
@@ -1087,8 +1091,22 @@
     }
   }
 
-  async function selectSessionStyle(styleId) {
+  // Keep the structured exercise and ordinary prompt independent when switching cards.
+  const styleDrafts = new Map();
+  async function selectSessionStyle(styleId, manual = false) {
     if (!styleId || state.selectedStyle === styleId) return;
+    const structured = styleId === "rescripting";
+    if (manual && structured !== (state.selectedStyle === "rescripting")) {
+      styleDrafts.set(!structured, {text: els.promptInput.value, template: state.activeTemplate,
+        base: state.outputBase, mode: els.promptMode.value});
+      const saved = styleDrafts.get(structured);
+      els.promptInput.value = saved?.text || "";
+      els.promptMode.value = saved?.mode || "auto";
+      state.activeTemplate = saved?.template || null;
+      state.outputBase = saved?.base || "session";
+      els.briefSelect.value = saved?.template ? encodeTemplateValue(saved.template.kind, saved.template.filename) : "";
+      els.restorePrompt.classList.add("hidden");
+    }
     stashCurrentSysPromptDraft();
     state.selectedStyle = styleId;
     try {
@@ -1194,7 +1212,7 @@
       button.textContent = names[style.id] || style.name;
       button.title = style.name;
       button.setAttribute("aria-pressed", String(style.id === state.selectedStyle));
-      button.addEventListener("click", () => selectSessionStyle(style.id));
+      button.addEventListener("click", () => selectSessionStyle(style.id, true));
       return button;
     }));
     document.getElementById("style-help").textContent = getStyleMeta(state.selectedStyle)?.subtitle || "";
@@ -1229,7 +1247,8 @@
   async function refreshStatus(initDefaults = false) {
     try {
       const status = await apiFetch("/api/status");
-      if (status.studio_api !== 1 || !Array.isArray(status.session_parts) ||
+      if (status.studio_api !== 1 || !status.session_styles?.some(s => s.id === "rescripting") ||
+          !Array.isArray(status.session_parts) ||
           !Array.isArray(status.llms) || !Array.isArray(status.tts_models)) {
         throw new Error("This page and the running Studio server use different versions. Restart Studio with .\\start_app.ps1 and click Retry.");
       }
@@ -1282,6 +1301,7 @@
         }
         renderStyleCards(status.session_styles);
         updateStyleBadgeAndPlaceholder();
+        updatePromptDirty();
       }
       if (initDefaults) {
         if (!els.outputDir.value.trim()) {
@@ -1447,7 +1467,7 @@
       const styleMeta = getStyleMeta(state.selectedStyle);
       const styleLabel = styleMeta ? styleMeta.name : state.selectedStyle;
       const lengthLabel = els.maxTokens.selectedOptions[0]?.textContent.split(" · ")[0] || "Standard";
-      return `${styleLabel} · ${selectedParts().join(" + ")} · ${lengthLabel}`;
+      return [styleLabel, selectedParts().join(" + "), state.selectedStyle === "rescripting" ? "Custom pauses" : lengthLabel].join(" · ");
     },
     async onSaveBrief(name, content) {
       const res = await apiFetch("/api/briefs", {
@@ -1504,7 +1524,7 @@
     if (!active) {
       openTemplateDialog({
         mode: "save-as",
-        defaultKind: "brief",
+        defaultKind: state.selectedStyle === "rescripting" ? "prompt" : "brief",
         currentText: text,
         preferCurrent: true,
       });
@@ -1713,6 +1733,7 @@
           content: normalizePromptText(data.content),
         };
         let switchedStyle = false;
+        if (!data.style && state.selectedStyle === "rescripting") await selectSessionStyle("classic");
         if (data.style && state.styles.some((s) => s.id === data.style)) {
           switchedStyle = state.selectedStyle !== data.style;
           await selectSessionStyle(data.style);
@@ -1881,6 +1902,25 @@
     }
   });
 
+  document.getElementById("rs-apply").addEventListener("click", async () => {
+    const previous = scriptSnapshot();
+    const script = rescripting.timing(previous.script);
+    try {
+      const result = await apiFetch("/api/rescripting/retime", {method: "POST", body: JSON.stringify({script})});
+      if (state.busy || previous.script !== els.scriptInput.value || state.selectedStyle !== "rescripting") return;
+      if (result.script !== previous.script) {
+        state.previousScript = previous;
+        els.undo.classList.remove("hidden");
+        els.scriptInput.value = result.script;
+        updateScriptStatsLocal();
+      }
+      showLintBanner(result);
+      showToast("Pauses applied. Preview the passage or render to hear the new timing.");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
   els.saveScriptBtn.addEventListener("click", async () => {
     const script = els.scriptInput.value;
     if (!script.trim()) {
@@ -1921,7 +1961,7 @@
     maybeAutoFillOutputFilename();
     els.scriptInput.scrollTop = 0;
     updateScriptStatsLocal();
-    showLintBanner(lint?.applied ? lint : null);
+    showLintBanner(lint?.applied || lint?.warnings?.length ? lint : null);
   }
 
   // A full paste or clearing the editor starts an unrelated script.
@@ -1990,6 +2030,11 @@
       } else {
         applyScript(text, original, lint);
       }
+      if (develop && state.selectedStyle === "rescripting" && els.promptInput.classList.contains("hidden")) {
+        rescripting.focus();
+        showActivity("Review the imagined response before generating your script.", 1, "done");
+        return;
+      }
       const editor = develop ? els.promptInput : els.scriptInput;
       editor.focus();
       editor.scrollIntoView({block: "center"});
@@ -2004,6 +2049,10 @@
   });
 
   function readyToWrite() {
+    if (state.systemPromptStyle !== state.selectedStyle || state.systemPromptVariant !== els.sysPromptVariant.value) {
+      showToast("Waiting for the selected system prompt. Reload it if needed.", "error");
+      return false;
+    }
     if (els.sysPromptInput.value.trim()) return true;
     showToast("System prompt cannot be empty.", "error");
     document.getElementById("writing-options").open = true;
@@ -2013,6 +2062,7 @@
 
   function writingOptions() {
     return {
+      rescripting: state.selectedStyle === "rescripting",
       context: [els.llm.selectedOptions[0].textContent, getStyleMeta(state.selectedStyle).name,
         selectedParts().join(" + ")].filter(Boolean).join(" · "),
       length: els.maxTokens.selectedOptions[0].textContent,
@@ -2020,6 +2070,7 @@
   }
 
   function developPrompt(autoStart) {
+    if (!rescripting.validate(true, true)) return;
     const original = currentPrompt();
     if (!original.prompt) {
       showToast("Enter a few notes in Prompt first.", "error");
@@ -2080,6 +2131,7 @@
   });
 
   els.generateBtn.addEventListener("click", () => {
+    if (!rescripting.validate(false, selectedParts().includes("main"))) return;
     const original = currentPrompt();
     if (!original.prompt) {
       showToast("Please enter a prompt first.", "error");
@@ -2232,6 +2284,7 @@
     state.lastOutputPath = result.output_mp3;
     els.audioPath.textContent = result.output_mp3;
     const available = Boolean(result.audio_url);
+    rescripting.playback(available ? result.playback : null);
     for (const element of [els.audioPlayer, els.downloadMp3Link, els.openFolderBtn]) {
       element.classList.toggle("hidden", !available);
     }

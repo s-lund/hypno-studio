@@ -262,9 +262,9 @@ def main() -> int:
     parser.add_argument("--ngl", type=int, default=None, help="Override GPU layers (-ngl)")
     parser.add_argument(
         "--style",
-        choices=["classic", "mantra", "identity"],
+        choices=generate.SESSION_STYLES,
         default=None,
-        help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements). Defaults to the brief's Session style header, or classic.",
+        help="Session style. Defaults to the brief's Session style header, or classic. Rescripting uses the meeting_pause.md fields.",
     )
     parser.add_argument(
         "--length",

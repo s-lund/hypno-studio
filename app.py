@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, model_valid
 import audio_layers
 import generate as gen_mod
 import lint as lint_mod
+import rescripting
 import run_session as session_mod
 import script_review
 import session_builder as builder
@@ -80,6 +81,13 @@ SESSION_STYLES: list[dict[str, str]] = [
         "subtitle": "Listen to direct “you are” statements without repeating.",
         "description": "Identity Imprint",
         "placeholder": "Describe the traits you want to reinforce. For example, remind me that I am patient, focused and ready to listen.",
+    },
+    {
+        "id": "rescripting",
+        "name": "Rescripting",
+        "subtitle": "Explore a different response to a familiar, manageable moment or feeling.",
+        "description": "Imagery rescripting",
+        "placeholder": "Use the meeting example to start a Rescripting session.",
     },
 ]
 SESSION_STYLE_IDS: set[str] = {s["id"] for s in SESSION_STYLES}
@@ -635,7 +643,7 @@ def stream_chat_completion(
         payload["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
     if response_schema is not None:
         payload["response_format"] = {"type": "json_schema", "json_schema": {
-            "name": "script_review", "schema": response_schema,
+            "name": "writing_result", "schema": response_schema,
         }}
 
     t0 = time.monotonic()
@@ -753,12 +761,13 @@ def preview_passage(req: PreviewRequest) -> str:
     prefix = "\n".join(lines[:req.first_line - 1])
     if req.auto_lint:
         # Match the full render even when an earlier line contains inline tags.
-        prefix = lint_mod.lint_script(prefix)[0]
+        prefix = lint_mod.lint_script(prefix, style="classic")[0]
     tags = [line for line in prefix.splitlines()
             if any(pattern.match(line.strip()) for pattern in (render.VOICE_RE, render.STYLE_RE, render.SPEED_RE))]
     passage = "\n".join([*tags, *lines[req.first_line - 1:req.last_line]])
     if req.auto_lint:
-        passage = lint_mod.lint_script(passage)[0]
+        # A partial passage may stop before a marker's actual pause target.
+        passage = lint_mod.lint_script(passage, style="classic")[0]
     if not any(isinstance(ev, render.SayEvent) for ev in render.parse_lines(passage.splitlines(), req.voice)):
         raise HTTPException(400, "Select at least one spoken line to preview.")
     return passage
@@ -975,9 +984,11 @@ class PipelineManager:
 
     def _run_generate(self, job: JobState, req: WritingJob) -> None:
         try:
-            self.ensure_llama_running(job, req.llm, req.profile)
-            job.emit("status", {"vram": self.get_vram(), "loaded_llm": req.llm, "llm_managed": self.owns_llm(),
-                                "parked_tts": self.speech.engine if self.speech.parked else None})
+            fixed_only = req.style == "rescripting" and isinstance(req, GenerateRequest) and "main" not in req.parts
+            if not fixed_only:
+                self.ensure_llama_running(job, req.llm, req.profile)
+                job.emit("status", {"vram": self.get_vram(), "loaded_llm": req.llm, "llm_managed": self.owns_llm(),
+                                    "parked_tts": self.speech.engine if self.speech.parked else None})
             if isinstance(req, ScriptReviewRequest):
                 result = self._review_script(job, req)
                 job.stage = "Writing review complete"
@@ -990,7 +1001,17 @@ class PipelineManager:
                 max_tokens=req.max_tokens,
             )
 
-            if isinstance(req, DevelopPromptRequest):
+            target = "develop" if isinstance(req, DevelopPromptRequest) else "generate"
+            temp = round(req.temperature, 2) if req.temperature is not None else get_default_temperature(target)
+            warning = None
+            if req.style == "rescripting":
+                raw_script, warning = self._rescript(job, req, temp)
+                if isinstance(req, DevelopPromptRequest):
+                    job.finish("done", result={"prompt": raw_script, "llm": req.llm,
+                                               "structured": True, "temperature": temp})
+                    return
+                mode_used = "rescripting"
+            elif isinstance(req, DevelopPromptRequest):
                 structured = req.mode == "brief" or (
                     req.mode == "auto" and try_parse_structured_brief(req.prompt) is not None
                 )
@@ -998,7 +1019,6 @@ class PipelineManager:
                     req.prompt, req.directions, req.style, length_key, req.no_intro_outro, structured,
                     parts=req.parts, expansion=req.expansion,
                 )
-                temp = round(req.temperature, 2) if req.temperature is not None else get_default_temperature("develop")
                 job.stage = "Developing prompt…"
                 job.emit("status", {"stage": job.stage, "log": f"Developing prompt (temperature {temp:.2f})..."})
                 dev_max_tokens = 2048 if structured else (None if req.expansion == "unlimited" else 1024)
@@ -1010,8 +1030,7 @@ class PipelineManager:
                 job.finish("done", result={"prompt": draft, "llm": req.llm, "structured": structured, "temperature": temp})
                 return
 
-            temp = round(req.temperature, 2) if req.temperature is not None else get_default_temperature("generate")
-            if isinstance(req, ReviseScriptRequest):
+            elif isinstance(req, ReviseScriptRequest):
                 job.stage = "Revising script…"
                 job.emit("status", {"stage": job.stage, "log": f"Revising script (temperature {temp:.2f})..."})
                 user = gen_mod.build_revision_prompt(req.script, req.directions, req.no_intro_outro, req.parts, req.style)
@@ -1035,6 +1054,8 @@ class PipelineManager:
                     "applied": True,
                 }
 
+            if warning:
+                lint_info["warnings"].append(warning)
             if job.cancel_event.is_set():
                 raise InterruptedError("Generation cancelled by user.")
             stats = compute_script_stats(final_script)
@@ -1062,11 +1083,46 @@ class PipelineManager:
         finally:
             self._release_job(job)
 
+    def _rescript(self, job: JobState, req: GenerateRequest | DevelopPromptRequest | ReviseScriptRequest,
+                  temperature: float) -> tuple[str, str | None]:
+        def complete(system: str, user: str, schema: dict | None = None) -> str:
+            job.stage = "Writing the imagined response…"
+            job.emit("status", {"stage": job.stage})
+            text, _, _ = stream_chat_completion(
+                base_url=self.llm_base_url, system_prompt=req.personalize(system), user_prompt=user,
+                max_tokens=256, cancel_event=job.cancel_event, on_token=lambda _: None, temperature=temperature,
+                response_schema=schema,
+            )
+            if job.cancel_event.is_set():
+                raise InterruptedError("Generation cancelled by user.")
+            return text
+
+        if isinstance(req, ReviseScriptRequest):
+            return rescripting.revise(req.script, req.directions, complete), None
+        develop = isinstance(req, DevelopPromptRequest)
+        plan = rescripting.parse(req.prompt, main=develop or "main" in req.parts, develop=develop)
+        if develop:
+            user = f"Need: {plan.need}\n{plan.model_input()}\nDirections: {req.directions}"
+            return plan.with_response(rescripting.draft_actions(complete, user)), None
+        draft = complete(req.system_prompt, plan.model_input()) if "main" in req.parts else ""
+        script, warning = rescripting.compose(plan, req.parts, draft)
+        if req.directions:
+            script = rescripting.revise(script, req.directions, complete)
+        return script, warning
+
     def _review_script(self, job: JobState, req: ScriptReviewRequest) -> dict[str, Any]:
         target = req.regenerate
         job.stage = f"Finding another wording for line {target.line}…" if target else "Reviewing the writing…"
         job.emit("status", {"stage": job.stage})
-        system, user = script_review.prompts(req.script, req.style, req.parts, target)
+        script = req.script
+        if req.style == "rescripting":
+            # Keep review suggestions away from the original cue and framing.
+            lines = script.split("\n")
+            editable = set(rescripting.spoken_indices(lines, rescripting.RESPONSE))
+            if not editable or (target and target.line - 1 not in editable):
+                raise ValueError("Select a script with a Rescripting imagined response to review.")
+            script = "\n".join(line if i in editable else "" for i, line in enumerate(lines))
+        system, user = script_review.prompts(script, req.style, req.parts, target)
         schema = script_review.Alternative if target else script_review.Report
         text, _, _ = stream_chat_completion(
             base_url=self.llm_base_url, system_prompt=req.personalize(system), user_prompt=user,
@@ -1075,7 +1131,7 @@ class PipelineManager:
         )
         if job.cancel_event.is_set():
             raise InterruptedError("Writing review cancelled.")
-        return script_review.read_result(text, req.script, target)
+        return script_review.read_result(text, script, target)
 
     def _generate_from_prompt(
         self,
@@ -1517,11 +1573,13 @@ class PipelineManager:
         req = review.request
         path = Path(req.output_dir) / review.filename
         available = path.is_file()
+        public = self._public_review(review_id, review)
         return {
             "filename": path.name, "output_mp3": str(path),
             "file_size_bytes": path.stat().st_size if available else None,
             "audio_url": f"/api/audio/{self.register_audio(path)}" if available else None,
-            "review": self._public_review(review_id, review),
+            "review": public,
+            "playback": rescripting.playback(req.script, public["lines"]),
         }
 
     def update_session(self, review_id: str, edit: ScriptUpdate, *, preview: bool):
@@ -1751,6 +1809,9 @@ class PipelineManager:
             cmd.append("--flac")
 
         plan_path = folder / "review.json"
+        timing_path = folder / "timing.json"
+        if persist and req.review == "off" and rescripting.MARKER.search(script_text):
+            cmd.extend(["--timing-output", str(timing_path)])
         if req.review != "off" or section:
             plan = {"action": action, "variants": variants, "words": req.review == "full"}
             if update:
@@ -1861,6 +1922,10 @@ class PipelineManager:
             job.stage = "New takes ready"
             return {"review": review}
 
+        chunks = review["lines"] if review else []
+        if timing_path.exists():
+            chunks = json.loads(timing_path.read_text(encoding="utf-8"))
+        playback = rescripting.playback(script_text, chunks)
         files = script_files(script_path, SCRIPTS_DIR, req.original_prompt)
         files.append((output_mp3, out_dir / output_mp3.name))
         if req.export_flac:
@@ -1875,6 +1940,7 @@ class PipelineManager:
         job.stage = "MP3 ready"
         return {
             "review": review,
+            "playback": playback,
             "output_mp3": str(output_mp3),
             "filename": output_mp3.name,
             "output_dir": str(output_mp3.parent),
@@ -1915,7 +1981,7 @@ class PipelineManager:
 
 
 class SaveSystemPromptRequest(BaseModel):
-    style: Literal["classic", "mantra", "identity"] = "classic"
+    style: gen_mod.SessionStyle = "classic"
     variant: Literal["full", "compact"] = "full"
     content: str
 
@@ -1937,7 +2003,7 @@ class PartSelection(BaseModel):
 class WritingRequest(PartSelection):
     profile: catalog.Profile = "balanced"
     llm: catalog.LlmId = catalog.DEFAULT_LLM
-    style: Literal["classic", "mantra", "identity"] = "classic"
+    style: gen_mod.SessionStyle = "classic"
     max_tokens: int = Field(default=3072, ge=256, le=16384)
     length: gen_mod.LengthKey | None = None
     temperature: float | None = Field(
@@ -1993,7 +2059,7 @@ WritingJob = GenerateRequest | DevelopPromptRequest | ReviseScriptRequest | Scri
 
 class LintRequest(BaseModel):
     script: str
-    style: Literal["classic", "mantra", "identity"] | None = None
+    style: gen_mod.SessionStyle | None = None
 
 
 class SaveScriptRequest(BaseModel):
@@ -2005,7 +2071,7 @@ class SaveScriptRequest(BaseModel):
 class SavePromptRequest(PartSelection):
     name: str = Field(..., min_length=1, max_length=120)
     prompt: str = Field(..., min_length=1)
-    style: Literal["classic", "mantra", "identity"] = "classic"
+    style: gen_mod.SessionStyle = "classic"
     mode: Literal["auto", "freeform", "brief"] = "auto"
     max_tokens: int = Field(default=3072, ge=256, le=16384)
     length: gen_mod.LengthKey | None = None
@@ -2267,7 +2333,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.get("/api/system-prompt")
     def api_get_system_prompt(
-        style: Literal["classic", "mantra", "identity"] = Query(default="classic"),
+        style: gen_mod.SessionStyle = Query(default="classic"),
         variant: Literal["full", "compact"] = Query(default="full"),
     ) -> dict[str, Any]:
         path = gen_mod.resolve_prompt_path(style, variant == "compact")
@@ -2557,7 +2623,29 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "stats": compute_script_stats(fixed),
         }
 
+    @application.post("/api/rescripting/retime")
+    def api_rescripting_retime(req: ScriptUpdate):
+        if not rescripting.MARKER.search(req.script):
+            raise HTTPException(400, "Generate a Rescripting script before applying pauses.")
+        lines = req.script.split("\n")
+        fixes, warnings = [], []
+        rescripting.repair_pauses(lines, fixes, warnings)
+        return {"script": "\n".join(lines), "fixes": fixes, "warnings": warnings}
+
     def start_writing(request: Request, req: WritingJob) -> dict[str, Any]:
+        if (isinstance(req, (ReviseScriptRequest, ScriptReviewRequest)) and req.style != "rescripting"
+                and rescripting.MARKER.search(req.script)):
+            raise HTTPException(400, "Select Rescripting to edit just the imagined response in this script.")
+        if isinstance(req, (DevelopPromptRequest, GenerateRequest)):
+            is_rescript = req.style == "rescripting"
+            if gen_mod.parse_brief_style(req.prompt) == "rescripting" and not is_rescript:
+                raise HTTPException(400, "Select Rescripting to use this prompt.")
+            if is_rescript:
+                develop = isinstance(req, DevelopPromptRequest)
+                try:
+                    rescripting.parse(req.prompt, main=develop or "main" in req.parts, develop=develop)
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
         if local_writer(request):
             req._global_rules = mgr.preferences.read().rules
         job = mgr.start_generate_job(req)

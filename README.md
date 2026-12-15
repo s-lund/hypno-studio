@@ -10,7 +10,7 @@ From PowerShell in this project folder, launch the configured installation with
 .\start_app.ps1
 ```
 
-1. **Session** — Choose the text model, style (Trance, Mantra or Identity), length and session prompt. Each style uses its own system prompt (global voice persona, perspective rules, and TTS tag/pacing mechanics), shown right under **Session style** with one-click access to **System prompt & writing options**. Use the unified **Templates & saved prompts** picker and **+ New** / **Save** / **Delete** / **Reset default** controls to create, edit, and manage local starting templates (`briefs/*.md`) and versioned saved prompts (`saved_prompts/*.json`). Editing a built-in example writes a gitignored local override in `briefs/` without modifying `examples/`. Starting briefs (`.md`) hold session-specific topic, imagery, and section goals; briefs with a `Session style:` header automatically select the matching style and system prompt.
+1. **Session** — Choose the text model, style (Trance, Mantra, Identity or [Rescripting](#rescripting)), timing and session prompt. Each style has its own system prompt under **System prompt & writing options**. Use **Templates & saved prompts** and **+ New** / **Save** / **Delete** / **Reset default** to manage local templates (`briefs/*.md`) and versioned prompts (`saved_prompts/*.json`). Editing a built-in example writes a gitignored local override in `briefs/` without modifying `examples/`. A `Session style:` header selects the matching style and system prompt.
 2. **Script** — Generate and review the streamed text, load a file, or paste your own script to skip generation. **Restore** brings back the previous script after generation. **Check & fix** repairs garbled dashes, curly quotes and ellipses, normalizes tags and spells out numbers. **Preview selection** plays a passage with the current voice and mix.
 3. **Voice & export** — Select the speech model, preview voices and star a default for each model. Layer optional pink noise, binaural beats, rhythmic pulse, reverb or echo, preview sound options live while adjusting parameters, choose timing and file name, and render to play or download the MP3. Enable FLAC for a second, lossless file.
 
@@ -26,7 +26,7 @@ Studio remembers performance and model choices in this browser. It starts with Q
 
 ### Create a session in parts
 
-Under **Session parts**, choose any one, two or all three parts for Trance, Mantra or Identity. All three are selected by default. Studio writes one script per generation, always in the order **Induction → Main → Awakener**. Induction settles attention. Main contains the suggestions, mantra cycles or Identity “you are” statements. Awakener brings the listener back to full alertness.
+Under **Session parts**, choose any one, two or all three parts for any style. All three are selected by default. Studio writes one script per generation, always in the order **Induction → Main → Awakener**. Induction settles attention. Main contains the suggestions, mantra cycles, Identity “you are” statements or imagined response. Awakener brings the listener back to full alertness.
 
 For example, you can generate three pieces separately for editing later.
 
@@ -39,6 +39,20 @@ For example, you can generate three pieces separately for editing later.
 A loaded brief or saved prompt supplies the name in place of `session`. The script and audio share the suggested name. Changing the settings for the next piece leaves the current script's name in place until you generate again. You can type a custom name at any time. The prompt library remembers the selection. Older prompts saved with “Skip intro and outro” open with only Main selected.
 
 Freeform length applies to the selected piece. Markdown briefs hold session-specific topic, imagery, and section goals (keeping voice persona and TTS tag mechanics in the system prompt). Add `Session style: classic`, `Session style: mantra`, or `Session style: identity` under the `#` title so Studio and the CLI automatically select the matching style and system prompt; the header line is stripped before sending notes to the model. Briefs keep the word targets of the included sections, scaled by the length preset. Start each `###` heading with `induction`, `main` or `awakener` to identify its part. Opening, framing and priming count as Induction. Closing, emergence and wake-up count as Awakener. Other headings, including deepener and reinforcement, count as Main. Each selected part needs a matching section in the brief.
+
+### Rescripting
+
+Choose **Rescripting** or open [meeting_pause.md](examples/meeting_pause.md) from **Templates & saved prompts**. This exercise explores a possible response to an everyday experience. Keep imagined alternatives separate from what happened. Avoid attempts to recover memories. Seek a qualified clinician for trauma work or flashbacks.
+
+1. Enter a short label for an event, a feeling or both. The preview shows the words the listener will hear. A private label such as “that moment” works. Saved prompts, script sidecars, speech caches, audio and reviews can retain your words locally.
+2. Optionally describe what would have helped. Write one or two actions in the first person, including any exact words in double quotes. **Develop response** can propose actions from a need. Check the draft before accepting.
+3. Choose **Brisk**, **Balanced** or **Spacious**, or set **Recall** and **Settling** independently from 1 to 10 seconds. These are listening preferences. **Generate script** creates one pass with fixed orientation, an optional invitation, a reminder of the present, your imagined actions and a return to the room. Main alone keeps a brief opening and return.
+4. Change the sliders and click **Apply pauses to script** to retime existing lines. **Restore** undoes the change. Use **Preview selection** to listen. Keep the section headings so **Check & fix** can restore the five timing points for a two-action response. Changing the pauses can reuse cached speech.
+5. After rendering, **More time** pauses playback, **Continue** resumes, **Imagine** jumps to the alternative and **Return to room** jumps to the ending. These controls use the recorded line positions in Studio. MP3 and FLAC exports play with fixed timing.
+
+Generation gives the text model only the imagined actions as session content. Studio checks the response against your words and uses the original wording with a warning if the model adds or drops details. **Revise script** and **Review writing** focus on the imagined response. Check the script before rendering. The form uses the labeled fields in the example, one per line, in place of the ordinary section planner and length presets.
+
+For the CLI, use `python run_session.py examples/meeting_pause.md` or `python generate.py examples/meeting_pause.md --parts main` with a running text server. The header selects `--style rescripting`.
 
 ### Develop a prompt and revise a script
 
