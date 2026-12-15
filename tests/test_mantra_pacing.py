@@ -199,6 +199,43 @@ class TestMantraLintHelpers(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("without a preceding repetition cue", warnings[0])
 
+    def test_standalone_continuation_cue_scales_to_active_mantra_and_preserves_praise(self) -> None:
+        script = (
+            "# main\n"
+            "[style: Low, velvety, dominant voice, slow and unhurried.]\n"
+            "[speed 0.85]\n"
+            "Repeat after me, out loud or quietly in your head.\n"
+            "My mind grows quiet when I stop fighting it.\n"
+            "[pause 3.5]\n"
+            "Good. That is it. Say it again.\n"
+            "[pause 3.5]\n"
+            "Notice how much easier the words are the second time.\n"
+            "[pause 1]\n"
+            "Now repeat this next phrase after me.\n"
+            "[speed 0.83]\n"
+            "I let go of every thought I do not need.\n"
+            "[pause 4.5]\n"
+            "Again, slower, and mean it.\n"
+            "[pause 4.5]\n"
+            "Yes... softer already.\n"
+            "Say it again.\n"
+            "[pause 4.5]\n"
+        )
+        fixed, fixes, warnings, errors = lint_mod.lint_script(script, style="mantra")
+        self.assertEqual((warnings, errors), ([], []))
+        # Both the spoken mantra AND standalone "Say it again." get 5s (9 words @ 0.85)
+        self.assertIn("My mind grows quiet when I stop fighting it.\n[pause 5]\n", fixed)
+        self.assertIn("Good. That is it. Say it again.\n[pause 5]\n", fixed)
+        # Narrator praise keeps its short [pause 1] and is NOT treated as a mantra
+        self.assertIn("Notice how much easier the words are the second time.\n[pause 1]\n", fixed)
+        # Second mantra (10 words @ 0.83 -> 6s) and both standalone repeats get [pause 6]
+        self.assertIn("I let go of every thought I do not need.\n[pause 6]\n", fixed)
+        self.assertIn("Again, slower, and mean it.\n[pause 6]\n", fixed)
+        self.assertIn("Yes... softer already.\nSay it again.\n[pause 6]\n", fixed)
+        self.assertEqual(len(fixes), 5)
+        # Idempotent on second pass
+        self.assertEqual(lint_mod.lint_script(fixed, style="mantra"), (fixed, [], [], []))
+
     def test_tags_between_cue_and_mantra_preserve_cue_and_speed(self) -> None:
         script = (
             "# main\n"

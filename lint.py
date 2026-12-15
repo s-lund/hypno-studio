@@ -195,6 +195,7 @@ def _apply_mantra_lint(
     pending_cue: Literal["initial", "initial_plural", "continuation"] | None = None
     pending_cue_line = 0
     active_round: Literal["initial", "initial_plural", "continuation"] | None = None
+    last_mantra_text: str | None = None
     last_mantra_norm: str | None = None
     seen_mantras_in_section: set[str] = set()
 
@@ -207,6 +208,24 @@ def _apply_mantra_lint(
             warnings.append(
                 f"Section '{section_label}' contains no first-person ('I'/'my') mantras."
             )
+
+    def peek_next_spoken_in_section(start_idx: int) -> tuple[str | None, float | None]:
+        """Return (next_spoken_line, first_pause_after_it) within the same section."""
+        k = start_idx
+        while k < n and not lines[k].startswith("#"):
+            if _is_spoken_line(lines[k]):
+                next_line = lines[k]
+                p = k + 1
+                next_pause: float | None = None
+                while p < n and not lines[p].startswith("#") and not _is_spoken_line(lines[p]):
+                    m_np = PAUSE_RE.match(lines[p])
+                    if m_np:
+                        next_pause = float(m_np.group(1))
+                        break
+                    p += 1
+                return next_line, next_pause
+            k += 1
+        return None, None
 
     n = len(lines)
     i = 0
@@ -227,6 +246,7 @@ def _apply_mantra_lint(
             pending_cue = None
             pending_cue_line = 0
             active_round = None
+            last_mantra_text = None
             last_mantra_norm = None
             seen_mantras_in_section = set()
             out.append(line)
@@ -259,12 +279,45 @@ def _apply_mantra_lint(
             j += 1
 
         role: Literal["mantra", "cue", "narrator"] = "narrator"
+        pause_target_text = line
         if current_part == "main":
             cue_kind = classify_repetition_cue(line)
             if cue_kind is not None:
-                role = "cue"
-                pending_cue = cue_kind
-                pending_cue_line = spoken_line_no
+                # Distinguish a pre-mantra cue ("Say it again." -> speaker repeats mantra) from a
+                # standalone repeat cue ("Say it again." -> listener repeats last_mantra_text in silence).
+                standalone_repeat = False
+                if cue_kind == "continuation" and last_mantra_text is not None:
+                    next_spoken, next_pause = peek_next_spoken_in_section(j)
+                    first_cue_pause = (
+                        float(PAUSE_RE.match(lines[trailing_pause_offsets[0]]).group(1))  # type: ignore[union-attr]
+                        if trailing_pause_offsets
+                        else None
+                    )
+                    if next_spoken is None:
+                        standalone_repeat = True
+                    elif is_first_person_mantra(next_spoken):
+                        standalone_repeat = False
+                    elif classify_repetition_cue(next_spoken) is not None or _SECOND_PERSON_RE.search(next_spoken):
+                        standalone_repeat = True
+                    elif (
+                        next_pause is not None
+                        and next_pause >= MANTRA_REP_PAUSE_MIN
+                        and (first_cue_pause is None or first_cue_pause <= MANTRA_NARRATOR_PAUSE_MAX)
+                    ):
+                        # Next line looks like an intended (non-first-person) mantra with its own long pause.
+                        standalone_repeat = False
+                    else:
+                        standalone_repeat = True
+
+                if standalone_repeat and last_mantra_text is not None:
+                    role = "mantra"
+                    pause_target_text = last_mantra_text
+                    active_round = "continuation"
+                    pending_cue = None
+                else:
+                    role = "cue"
+                    pending_cue = cue_kind
+                    pending_cue_line = spoken_line_no
             elif is_first_person_mantra(line):
                 role = "mantra"
                 section_first_person_mantras += 1
@@ -292,6 +345,7 @@ def _apply_mantra_lint(
                             "(add a cue such as 'Repeat after me.' before it)."
                         )
                 seen_mantras_in_section.add(norm)
+                last_mantra_text = line
                 last_mantra_norm = norm
             elif pending_cue is not None:
                 # Immediately follows a repetition cue, so the listener will treat it as a mantra.
@@ -307,21 +361,22 @@ def _apply_mantra_lint(
                 active_round = pending_cue
                 pending_cue = None
                 seen_mantras_in_section.add(norm)
+                last_mantra_text = line
                 last_mantra_norm = norm
             else:
                 role = "narrator"
                 active_round = None
-                last_mantra_norm = None
         else:
             role = "narrator"
             pending_cue = None
             active_round = None
+            last_mantra_text = None
             last_mantra_norm = None
 
         # Emit trailing non-spoken block [i + 1 : j], normalizing or inserting pauses by role.
         if role == "mantra":
-            expected = mantra_repetition_pause(line, current_speed)
-            words = len(_WORD_RE.findall(line))
+            expected = mantra_repetition_pause(pause_target_text, current_speed)
+            words = len(_WORD_RE.findall(pause_target_text))
             spd_str = format_float(current_speed, keep_decimal=True)
             exp_str = format_float(expected)
             if not trailing_pause_offsets:
