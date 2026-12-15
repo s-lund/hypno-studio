@@ -60,7 +60,16 @@ commentary. Leave all other lines intact. Ignore technical formatting. Return JS
 def prompts(script: str, style: str, parts: list[generate.SessionPart],
             regenerate: Suggestion | None) -> tuple[str, str]:
     numbered = "\n".join(f"{n}: {line.strip()}" for n, line in enumerate(script.split("\n"), 1))
-    user = f"Intended style: {style}\n{generate.parts_directive(parts, style)}\n\nScript:\n{numbered}\n\n"
+    user = f"Intended style: {style}\n{generate.parts_directive(parts, style)}\n"
+    if style == "mantra":
+        user += (
+            "Mantra checks: ensure every new mantra round and first occurrence of a mantra is preceded by "
+            "an explicit repetition cue before it is spoken (use 'again'/'once more' only after the mantra "
+            "was introduced); keep repeatable mantras strictly first-person ('I'/'my') and distinct from "
+            "second-person narrator guidance; flag passive body-relaxation narration that drifts away from "
+            "mantra practice or narrator lines paired with repetition-length silences.\n"
+        )
+    user += f"\nScript:\n{numbered}\n\n"
     if regenerate:
         user += (
             "Give a different replacement for ONLY this finding, fixing the same issue. "

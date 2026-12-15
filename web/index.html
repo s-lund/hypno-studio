@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <header class="topbar">
@@ -73,6 +73,15 @@
         <label>Session style</label>
         <div id="style-grid" class="segmented" role="group" aria-label="Session style"></div>
         <p id="style-help" class="hint"></p>
+        <div class="sysprompt-bar" id="sysprompt-bar">
+          <div class="sysprompt-bar-head">
+            <span class="sysprompt-tag">System prompt</span>
+            <span id="sysprompt-summary" class="sysprompt-summary">Classic Trance · Full</span>
+            <span id="sysprompt-bar-dirty" class="badge hidden">Unsaved</span>
+            <button type="button" id="inspect-sysprompt-btn" class="text-btn" aria-controls="writing-options" aria-expanded="false">Inspect / edit</button>
+          </div>
+          <p class="sysprompt-role">Controls voice persona, perspective, and TTS tags &amp; pacing.</p>
+        </div>
       </div>
 
       <div class="field" role="group" aria-labelledby="parts-label">
@@ -101,10 +110,25 @@
         </label>
       </div>
       <div class="field grow">
-        <div class="row">
-          <label for="prompt-input">Prompt</label>
-          <select id="brief-select" class="compact" aria-label="Load existing brief"><option>Load brief…</option></select>
+        <div class="row prompt-head">
+          <label for="prompt-input">Session prompt</label>
+          <span id="template-source" class="template-tag hidden"></span>
         </div>
+        <p class="hint" id="prompt-role-hint">Session topic, imagery, and section goals. Templates with a <code>Session style:</code> header switch styles automatically.</p>
+        <div class="row template-picker">
+          <select id="brief-select" class="grow" aria-label="Templates and saved prompts">
+            <option value="">Templates &amp; saved prompts…</option>
+          </select>
+          <button type="button" id="new-template-btn" class="btn" title="Create a new starting template or saved prompt">+ New</button>
+        </div>
+        <div class="row template-actions" id="template-actions">
+          <button type="button" id="save-template-btn" class="btn" title="Save changes to the active template or save as new">Save as…</button>
+          <button type="button" id="save-next-prompt-btn" class="btn hidden" title="Save a copy with the next version number">Next version</button>
+          <button type="button" id="delete-template-btn" class="btn hidden" title="Delete this custom template or saved prompt">Delete</button>
+          <button type="button" id="reset-template-btn" class="btn hidden" title="Remove local override and restore the built-in example">Reset default</button>
+          <button type="button" id="discard-template-btn" class="text-btn hidden" title="Discard unsaved edits in the prompt editor">Discard</button>
+        </div>
+        <p id="template-hint" class="hint hidden"></p>
         <textarea id="prompt-input" rows="6" placeholder="Describe the session you want to create."></textarea>
         <div class="row develop-tools">
           <button class="btn writing-action" id="develop-prompt" disabled>Develop prompt</button>
@@ -122,23 +146,8 @@
           <span>My preferences</span><small id="preferences-count">Local</small>
         </button>
       </div>
-
-      <details>
-        <summary>Prompt library</summary>
-        <div class="stack">
-          <div class="row">
-            <select id="saved-prompt-select" aria-label="Load saved prompt"><option>Saved prompts…</option></select>
-            <button id="delete-prompt-btn" class="btn" disabled>Delete</button>
-          </div>
-          <input id="prompt-name-input" type="text" maxlength="120" placeholder="Name this prompt" aria-label="Saved prompt name" />
-          <div class="row">
-            <button id="save-prompt-btn" class="btn grow">Save prompt</button>
-            <button id="save-next-prompt-btn" class="btn grow" title="Save a copy with the next version number">Save next version</button>
-          </div>
-        </div>
-      </details>
       <details id="writing-options">
-        <summary>Writing options <span id="sysprompt-dirty" class="badge hidden">Unsaved edits</span></summary>
+        <summary>System prompt &amp; writing options <span id="sysprompt-dirty" class="badge hidden">Unsaved edits</span></summary>
         <div class="stack">
           <label class="check"><input id="gen-auto-lint" type="checkbox" checked />Auto-fix generated tags and numbers</label>
           <div class="row"><label for="sysprompt-input">System prompt</label><small id="sysprompt-style-badge"></small></div>
@@ -150,7 +159,7 @@
             <button id="save-sysprompt-btn" class="btn">Save to file</button>
           </div>
           <textarea id="sysprompt-input" rows="10" spellcheck="false"></textarea>
-          <p class="hint">Edits apply to your next script. Save to file to keep a local copy for this style and variant.</p>
+          <p class="hint">Defines global voice persona, perspective rules, and TTS tag/pacing mechanics for this style. Edits apply to your next script; Save to file keeps a local override in <code>prompts/</code>.</p>
         </div>
       </details>
 
@@ -200,7 +209,8 @@
       <details>
         <summary>Script tag guide</summary>
         <div class="stack guide">
-          <p><code>[pause 2]</code> Add 0.5 to 10 seconds of silence.</p>
+          <p><code>[pause 2]</code> Add 0.5 to 10 seconds of silence. Adjacent spoken lines automatically use Line gap (0.6 s) and blank lines use Paragraph gap (1.2 s) when no pause tag is present.</p>
+          <p><strong>Mantra pacing:</strong> Narrator framing, cues, and praise rely on natural line/blank-line gaps (optional <code>[pause 1]</code> after a cue, max <code>[pause 2]</code> for a breath or round break). Longer pauses (<code>[pause 2.5]</code>–<code>[pause 8]</code>) follow repeatable first-person mantras only, scaled as <code>1 s + 0.4 s/word ÷ speed</code> (rounded to 0.5 s).</p>
           <p><code>[speed 0.9]</code> Set tempo from 0.6 to 1 without shifting pitch.</p>
           <p><code># Section</code> Mark a section without reading its name aloud.</p>
           <p data-qwen-only><code>[style: Speak softly.]</code> Direct Qwen’s delivery.</p>
@@ -208,7 +218,7 @@
         </div>
       </details>
       <div class="row script-actions">
-        <button id="lint-btn" class="btn grow" title="Check tags and spell out numbers">
+        <button id="lint-btn" class="btn grow" title="Check tags, pacing, and spell out numbers">
           <svg viewBox="0 0 24 24"><path d="m3 6 2 2 4-5M3 16l2 2 4-5M13 6h8m-8 10h8"/></svg>
           Check &amp; fix
         </button>
@@ -289,6 +299,7 @@
             <label>Line gap (s)<input id="opt-line-gap" type="number" min="0" max="5" step="0.1" value="0.6" /></label>
             <label>Paragraph gap (s)<input id="opt-para-gap" type="number" min="0" max="10" step="0.1" value="1.2" /></label>
           </div>
+          <p class="hint">Inserted automatically between spoken lines and blank lines whenever no <code>[pause N]</code> tag is present.</p>
           <label class="check"><input id="render-auto-lint" type="checkbox" checked />Check and fix before rendering</label>
           <label class="check"><input id="opt-flac" type="checkbox" />Also save lossless FLAC</label>
         </div>
@@ -582,12 +593,49 @@
     </form>
     <p class="hint err" role="alert" id="preferences-error"></p>
   </dialog>
+  <dialog id="template-dialog" aria-labelledby="template-dialog-title">
+    <form id="template-form" class="stack" autocomplete="off">
+      <div class="row">
+        <h2 id="template-dialog-title">New starting template</h2>
+        <span class="local">Local</span>
+      </div>
+      <label>Save as
+        <select id="template-kind">
+          <option value="brief">Starting template (.md)</option>
+          <option value="prompt">Saved prompt (.json with settings)</option>
+        </select>
+      </label>
+      <p class="hint" id="template-kind-help"></p>
+      <label>Name
+        <input id="template-name" type="text" maxlength="120" required placeholder="e.g. evening_rain" />
+      </label>
+      <p class="hint" id="template-path-hint"></p>
+      <div class="field">
+        <div class="row template-content-head">
+          <label for="template-content">Content</label>
+          <div class="row template-content-tools">
+            <button type="button" class="text-btn hidden" id="template-use-current">Copy current prompt</button>
+            <button type="button" class="text-btn" id="template-use-starter">Brief starter</button>
+            <button type="button" class="text-btn" id="template-clear-content">Clear</button>
+          </div>
+        </div>
+        <textarea id="template-content" rows="9" required placeholder="Write a Markdown brief or reusable prompt text."></textarea>
+      </div>
+      <p class="hint err" role="alert" id="template-error"></p>
+      <div class="row">
+        <button type="button" class="btn" id="template-cancel">Cancel</button>
+        <span class="grow"></span>
+        <button type="submit" class="btn primary" id="template-submit">Create template</button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/static/review.js?v=10"></script>
   <script src="/static/builder.js?v=1"></script>
   <script src="/static/preferences.js?v=1"></script>
   <script src="/static/writing.js?v=2"></script>
   <script src="/static/script-review.js?v=1"></script>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/templates.js?v=2"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

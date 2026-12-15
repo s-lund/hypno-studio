@@ -262,8 +262,8 @@ def main() -> int:
     parser.add_argument(
         "--style",
         choices=["classic", "mantra", "identity"],
-        default="classic",
-        help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements)",
+        default=None,
+        help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements). Defaults to the brief's Session style header, or classic.",
     )
     parser.add_argument("--parts", nargs="+", choices=generate.SESSION_PARTS,
                         help="Select one or more session parts in playback order")
@@ -327,12 +327,18 @@ def main() -> int:
     elif args.only == "render":
         do_gen, do_lint, do_render = False, False, True
 
+    effective_style = (
+        args.style
+        or (generate.parse_brief_style(args.input_path) if args.input_path.suffix.lower() == ".md" else None)
+        or "classic"
+    )
+
     # If user passed a .txt script directly and didn't request generate, use it as the script
     if args.input_path.suffix.lower() == ".txt" and not do_gen:
         script_path = args.script or args.input_path
     else:
         try:
-            script_path = args.script or SCRIPTS_DIR / generate.default_script_name(args.input_path, args.style, args.parts)
+            script_path = args.script or SCRIPTS_DIR / generate.default_script_name(args.input_path, effective_style, args.parts)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -365,7 +371,7 @@ def main() -> int:
                 "--base-url",
                 base_url,
                 "--style",
-                args.style,
+                effective_style,
             ]
             if args.parts:
                 gen_cmd.extend(["--parts", *args.parts])
@@ -380,7 +386,7 @@ def main() -> int:
             run_stage(gen_cmd, "Generate Script (LLM)")
 
         if do_lint:
-            lint_cmd = [python_exe, str(PROJECT_ROOT / "lint.py"), str(script_path)]
+            lint_cmd = [python_exe, str(PROJECT_ROOT / "lint.py"), str(script_path), "--style", effective_style]
             run_stage(lint_cmd, "Lint Script")
 
         # Always stop llama-server BEFORE loading TTS into VRAM

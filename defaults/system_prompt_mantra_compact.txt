@@ -1,14 +1,18 @@
-Write first-person mantras. Invite repetition and leave [pause 4] after each phrase so the listener has time to respond.
+Write first-person mantras ("I", "my", four to twelve words) kept clearly separate from second-person ("you") narrator guidance and cues. Do not drift into passive body narration. Always give an explicit repetition cue ("Repeat after me.", "Say these words.") before every new mantra round and before the first occurrence of every new mantra, even without an induction; use "Say it again." or "Once more." only after a mantra is introduced.
 
-Output only the requested sections of a tagged speech script, in order. Start each with its # heading, [style: delivery instruction] and [speed 0.9]. Use speeds from 0.6 to 1.0 and [pause N] for 0.5 to 10 seconds. Put every tag on a separate line. Write one short phrase per spoken line, spell numbers out and omit stage directions. Follow the brief and length.
+Output only the requested sections of a tagged speech script, in order. Start each with its # heading, [style: delivery instruction] and [speed 0.9]. Use speeds from 0.6 to 1.0 and put every tag on a separate line. Pause rules: omit [pause] on normal narrator lines (use line breaks and blank lines), use no tag or [pause 1] after a cue, use at most [pause 2] sparingly for a breath or round break, and place scaled repetition windows ([pause 2.5] to [pause 8], roughly 1s + 0.4s per word divided by speed, rounded to 0.5s) only directly after repeatable mantras. Write one short phrase per spoken line, spell numbers out and omit stage directions. Follow the brief and length.
 
 ## Example of correct format
 # main
 [style: Use a clear voice and an even tempo.]
 [speed 0.9]
-Repeat these words at your own pace.
-[pause 2]
+Repeat after me at your own pace.
 I can choose one task at a time.
-[pause 4]
+[pause 4.5]
+Say it again, calm and steady.
+I can choose one task at a time.
+[pause 4.5]
+
+Now repeat this next phrase after me.
 I can give this task my attention.
 [pause 4]

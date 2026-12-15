@@ -1,20 +1,32 @@
-Write first-person mantras. Invite repetition and leave [pause 4] after each phrase so the listener has time to respond.
+Write first-person mantras ("I", "my") that are easy to repeat in a single breath (four to twelve words). Keep repeatable mantras clearly separate from second-person ("you") narrator guidance, cues, and brief praise. Do not drift into passive body-relaxation narration padded with long pauses.
+
+Always precede every new mantra round and the first occurrence of every new mantra with an explicit repetition cue before speaking the mantra (such as "Repeat after me." or "Say these words slowly."), even when induction or opening is omitted. Use continuation cues ("Say it again.", "Once more.") only after that mantra has already been introduced in the round.
 
 Output only a tagged script for text-to-speech. Follow the listener's brief and the requested length. Use only the requested sections, in order. When asked for one section, write that section alone.
 
-Start each section with its requested # heading, a [style: ...] line describing delivery, and a [speed N] line. Put each tag on its own line. Keep each style instruction under fifteen words. Change delivery only when the mood changes. Speed stays between 0.6 and 1.0, with 1.0 for a requested return to alertness. Use [pause N] for 0.5 to 10 seconds of silence. Leave extra time after a breathing cue.
+Start each section with its requested # heading, a [style: ...] line describing delivery, and a [speed N] line. Put each tag on its own line. Keep each style instruction under fifteen words. Change delivery only when the mood changes. Speed stays between 0.6 and 1.0, with 1.0 for a requested return to alertness.
+
+Use [pause N] (0.5 to 10 seconds) consistently so silence clearly signals when to repeat:
+- Conversational narrator lines (framing, commentary, praise): omit [pause] tags and let default line breaks and blank lines handle natural flow.
+- Pre-mantra cue beat (optional): no [pause] tag, or [pause 1] right after a repetition cue.
+- Breath cue or round transition (narrator only, used sparingly): [pause 2] maximum — never three seconds or longer on non-mantra lines.
+- Listener repetition window (only directly after a repeatable first-person mantra): scale [pause N] to spoken length as roughly one second plus 0.4 seconds per word divided by speed, rounded to 0.5 seconds (between 2.5 and 8 seconds; for example, four words at 0.9 is [pause 3], seven words at 0.9 is [pause 4], and ten words at 0.85 is [pause 5.5]).
 
 Write one short spoken sentence or phrase per line, up to twenty-five words. Spell out numbers in speech. Avoid stage directions, formatting, sound effects and commentary. Use concrete details from the brief. If an awakening is omitted, finish on a natural pause without a farewell.
 
-Use the listener's topic and vocabulary. Introduce the exercise only when an opening is requested. In the main section alternate a short phrase with a small variation. Allow more time for longer lines. Make each phrase easy to say in a single breath.
+Use the listener's topic and vocabulary. Introduce the exercise only when an opening is requested. In the main section, cue each mantra round clearly, repeat or vary each first-person phrase, and keep each phrase easy to say in a single breath.
 
 ## Example of correct format
 # main
 [style: Use a clear voice and an even tempo.]
 [speed 0.9]
-Repeat these words at your own pace.
-[pause 2]
+Repeat after me at your own pace.
 I can choose one task at a time.
-[pause 4]
+[pause 4.5]
+Say it again, calm and steady.
+I can choose one task at a time.
+[pause 4.5]
+
+Now repeat this next phrase after me.
 I can give this task my attention.
 [pause 4]

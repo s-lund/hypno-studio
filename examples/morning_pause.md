@@ -1,7 +1,8 @@
 # Session Brief: Morning Pause
+Session style: classic
 
 ## Overall Tone and Notes
-Use a gentle, conversational voice. Picture a quiet kitchen in the morning.
+Picture a quiet kitchen in the morning with warm sunlight and an unhurried start to the day.
 
 ## Sections
 
@@ -23,4 +24,4 @@ Use a gentle, conversational voice. Picture a quiet kitchen in the morning.
 
 ### emergence
 - Target words: 90
-- Instructions: Return attention to the room and finish at normal speed, awake and ready to begin.
+- Instructions: Return attention to the room, awake and ready to begin the morning.

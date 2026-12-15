@@ -1,7 +1,8 @@
 # Session Brief: Daily Focus
+Session style: mantra
 
 ## Overall Tone and Notes
-Use short first-person phrases and a clear, friendly voice.
+Focus on steady single-tasking with short, grounded affirmations for everyday work.
 
 ## Sections
 
@@ -11,15 +12,15 @@ Use short first-person phrases and a clear, friendly voice.
 
 ### priming
 - Target words: 80
-- Instructions: Invite an easy breath and explain when to repeat each phrase.
+- Instructions: Invite an easy breath, settle awake attention, and explain how repeating short phrases helps anchor attention on one task.
 
 ### mantra cycle one
 - Target words: 150
-- Instructions: Offer two phrases about choosing a single task. Leave four seconds for each response.
+- Instructions: Explicitly cue the listener before introducing two core first-person phrases about choosing a single task and letting distractions wait.
 
 ### reinforcement
 - Target words: 120
-- Instructions: Revisit each phrase in the context of a familiar morning routine.
+- Instructions: Explicitly cue each repetition round as you revisit those phrases in the context of a familiar morning routine.
 
 ### closing
 - Target words: 80

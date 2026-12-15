@@ -7,6 +7,7 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from typing import Literal
 
 from num2words import num2words
 
@@ -19,6 +20,11 @@ PAUSE_MIN, PAUSE_MAX = 0.5, 10.0
 SPEED_MIN, SPEED_MAX = 0.6, 1.0
 MAX_WORDS_PER_LINE = 25
 MAX_CONSECUTIVE_REPEATS = 3
+
+MANTRA_REP_PAUSE_MIN = 2.5
+MANTRA_REP_PAUSE_MAX = 8.0
+MANTRA_NARRATOR_PAUSE_MAX = 2.0
+MANTRA_CUE_PAUSE_MAX = 1.0
 
 VALID_SPEAKERS = frozenset(QWEN_VOICES)
 
@@ -50,6 +56,336 @@ EMOJI_RE = re.compile(
 # Numbers in spoken text (ordinals, decimals, integers)
 ORDINAL_RE = re.compile(r"\b(\d+)(st|nd|rd|th)\b", re.IGNORECASE)
 NUMBER_RE = re.compile(r"\b(\d+(?:\.\d+)?)\b")
+
+_WORD_RE = re.compile(r"[A-Za-z0-9']+")
+_ENGLISH_MARKERS_RE = re.compile(
+    r"\b(?:the|and|you|your|my|i|am|is|are|to|of|in|a|it|with|this|that|not|for|be|can|will|repeat|say|let|now|again)\b",
+    re.IGNORECASE,
+)
+_FIRST_PERSON_RE = re.compile(r"\b(?:I|I'm|I've|I'll|I'd|my|myself|mine|me)\b", re.IGNORECASE)
+_FIRST_PERSON_LEAD_RE = re.compile(r"^\s*(?:I|I'm|I've|I'll|I'd|my)\b", re.IGNORECASE)
+_SECOND_PERSON_RE = re.compile(
+    r"\b(?:you|your|yours|yourself|yourselves|you're|you've|you'll|you'd)\b",
+    re.IGNORECASE,
+)
+_REFLECTIVE_REPEAT_RE = re.compile(
+    r"\b(?:every\s+time|each\s+time|whenever|when|while|because|how|that|once|before|after|as)\s+you\b"
+    r"[^.!?;,]*\b(?:repeat|say|speak|echo|whisper)\b",
+    re.IGNORECASE,
+)
+_NEW_PHRASE_RE = re.compile(r"\b(?:next|new)\s+(?:phrase|mantra|line|one|words?|affirmation)\b", re.IGNORECASE)
+_PLURAL_CUE_RE = re.compile(
+    r"\b(?:these\s+(?:words|phrases|mantras|lines|affirmations)|"
+    r"each\s+(?:phrase|mantra|line|one|word|affirmation)|"
+    r"the\s+following(?:\s+(?:words|phrases|mantras|lines))?)\b",
+    re.IGNORECASE,
+)
+_CONTINUATION_CUE_RE = re.compile(
+    r"(?:\b(?:say|speak|repeat|echo|whisper)\s+(?:it|that|this|them|the\s+(?:words?|phrase|mantra|line))?"
+    r"(?:\s+\w+){0,3}\s+(?:again|once\s+more|one\s+more\s+time)\b"
+    r"|\b(?:say|speak|echo|whisper)\s+it\b"
+    r"|\b(?:once\s+more|one\s+more\s+time)\b"
+    r"|^\s*(?:(?:good|yes|lovely|wonderful|that\s+is\s+it|that's\s+it|now|and)\s*[.,!]*\s*)*again\b)",
+    re.IGNORECASE,
+)
+_INITIAL_CUE_RE = re.compile(
+    r"(?:\brepeat\b"
+    r"|\b(?:say|speak|echo|whisper)\s+(?:this|these|the\s+(?:next|following|words?|phrase|mantra|line)|"
+    r"after\s+me|with\s+me|aloud|out\s+loud|quietly|softly|slowly|firmly|clearly|to\s+yourself|in\s+your\s+(?:head|mind))\b"
+    r"|\btell\s+yourself\b"
+    r"|\byour\s+turn\b"
+    r"|\b(?:let\s+yourself|hear\s+yourself|now)\s+say\b"
+    r"|\btry\s+(?:this|these)\s+(?:phrase|mantra|words?|line)\b)",
+    re.IGNORECASE,
+)
+
+
+def _mantra_section_part(heading_line: str) -> Literal["induction", "main", "awakener"]:
+    name = heading_line.lstrip("#").strip()
+    heading = re.sub(r"[^a-z]+", " ", name.lower()).strip()
+    if re.match(r"^(?:intro(?:duction)?|opening|framing|priming|induction)\b", heading):
+        return "induction"
+    if re.match(r"^(?:awakener|awakening|outro|closing|emergence|wake(?: ?up)?|wrap ?up|return to alertness)\b", heading):
+        return "awakener"
+    return "main"
+
+
+def mantra_repetition_pause(text: str, speed: float = 0.9) -> float:
+    """Compute a listener repetition window scaled to word count and speed.
+
+    Formula: 1.0s buffer + (0.4s per word / speed), rounded to 0.5s, clamped to 2.5–8.0s.
+    """
+    words = len(_WORD_RE.findall(text))
+    effective_speed = min(max(speed, SPEED_MIN), SPEED_MAX)
+    raw = 1.0 + words * (0.4 / effective_speed)
+    rounded = round(raw * 2.0) / 2.0
+    return min(max(rounded, MANTRA_REP_PAUSE_MIN), MANTRA_REP_PAUSE_MAX)
+
+
+def classify_repetition_cue(text: str) -> Literal["initial", "initial_plural", "continuation"] | None:
+    """Classify a spoken line as an explicit initial repetition cue, continuation cue, or None."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    # A first-person sentence without second-person pronouns or "after/with me" is a mantra, not a cue.
+    if (
+        _FIRST_PERSON_LEAD_RE.search(stripped)
+        and not _SECOND_PERSON_RE.search(stripped)
+        and not re.search(r"\b(?:after|with)\s+me\b", stripped, re.IGNORECASE)
+    ):
+        return None
+    cleaned = _REFLECTIVE_REPEAT_RE.sub("", stripped)
+    if not cleaned.strip():
+        return None
+    if _CONTINUATION_CUE_RE.search(cleaned) and not _NEW_PHRASE_RE.search(cleaned):
+        return "continuation"
+    if _INITIAL_CUE_RE.search(cleaned):
+        return "initial_plural" if _PLURAL_CUE_RE.search(cleaned) else "initial"
+    return None
+
+
+def is_first_person_mantra(text: str) -> bool:
+    """Return True if a spoken line is a repeatable first-person ('I'/'my') mantra."""
+    if classify_repetition_cue(text) is not None:
+        return False
+    if _SECOND_PERSON_RE.search(text):
+        return False
+    return bool(_FIRST_PERSON_RE.search(text))
+
+
+def _is_spoken_line(line: str) -> bool:
+    return bool(
+        line
+        and not line.startswith("#")
+        and not STYLE_RE.match(line)
+        and not SPEED_RE.match(line)
+        and not PAUSE_RE.match(line)
+        and not VOICE_RE.match(line)
+    )
+
+
+def _norm_phrase(text: str) -> str:
+    return " ".join(_WORD_RE.findall(text.lower()))
+
+
+def _looks_english(lines: list[str]) -> bool:
+    spoken = [ln for ln in lines if _is_spoken_line(ln)]
+    if not spoken:
+        return False
+    hits = sum(len(_ENGLISH_MARKERS_RE.findall(ln)) for ln in spoken)
+    return hits >= (1 if len(spoken) <= 2 else 2)
+
+
+def _apply_mantra_lint(
+    lines: list[str],
+    fixes: list[str],
+    warnings: list[str],
+) -> list[str]:
+    """Normalize mantra pauses and validate explicit repetition cues in mantra scripts."""
+    if not _looks_english(lines):
+        return lines
+
+    out: list[str] = []
+    current_part: Literal["induction", "main", "awakener"] = "main"
+    section_label = "main"
+    section_spoken_count = 0
+    section_first_person_mantras = 0
+
+    current_speed = 0.9
+    pending_cue: Literal["initial", "initial_plural", "continuation"] | None = None
+    pending_cue_line = 0
+    active_round: Literal["initial", "initial_plural", "continuation"] | None = None
+    last_mantra_norm: str | None = None
+    seen_mantras_in_section: set[str] = set()
+
+    def finish_section() -> None:
+        if pending_cue is not None:
+            warnings.append(
+                f"Output line {pending_cue_line}: repetition cue is not followed by a mantra."
+            )
+        if current_part == "main" and section_spoken_count > 0 and section_first_person_mantras == 0:
+            warnings.append(
+                f"Section '{section_label}' contains no first-person ('I'/'my') mantras."
+            )
+
+    n = len(lines)
+    i = 0
+    while i < n:
+        line = lines[i]
+
+        if line == "":
+            out.append(line)
+            i += 1
+            continue
+
+        if line.startswith("#"):
+            finish_section()
+            current_part = _mantra_section_part(line)
+            section_label = line
+            section_spoken_count = 0
+            section_first_person_mantras = 0
+            pending_cue = None
+            pending_cue_line = 0
+            active_round = None
+            last_mantra_norm = None
+            seen_mantras_in_section = set()
+            out.append(line)
+            i += 1
+            continue
+
+        m_spd = SPEED_RE.match(line)
+        if m_spd:
+            current_speed = float(m_spd.group(1))
+            out.append(line)
+            i += 1
+            continue
+
+        if STYLE_RE.match(line) or VOICE_RE.match(line) or PAUSE_RE.match(line):
+            out.append(line)
+            i += 1
+            continue
+
+        # Spoken line: append it and inspect any trailing tags/pauses before the next spoken line or heading.
+        section_spoken_count += 1
+        out.append(line)
+        spoken_line_no = len(out)
+
+        # Look ahead over non-spoken, non-heading lines that immediately follow this spoken line.
+        j = i + 1
+        trailing_pause_offsets: list[int] = []
+        while j < n and not lines[j].startswith("#") and not _is_spoken_line(lines[j]):
+            if PAUSE_RE.match(lines[j]):
+                trailing_pause_offsets.append(j)
+            j += 1
+
+        role: Literal["mantra", "cue", "narrator"] = "narrator"
+        if current_part == "main":
+            cue_kind = classify_repetition_cue(line)
+            if cue_kind is not None:
+                role = "cue"
+                pending_cue = cue_kind
+                pending_cue_line = spoken_line_no
+            elif is_first_person_mantra(line):
+                role = "mantra"
+                section_first_person_mantras += 1
+                norm = _norm_phrase(line)
+                is_new = norm not in seen_mantras_in_section
+                if pending_cue in ("initial", "initial_plural"):
+                    active_round = pending_cue
+                    pending_cue = None
+                elif pending_cue == "continuation":
+                    if is_new:
+                        warnings.append(
+                            f"Output line {spoken_line_no}: new mantra is preceded only by a continuation cue; "
+                            "add an explicit invitation (such as 'Repeat after me.') before introducing a new mantra."
+                        )
+                    active_round = "continuation"
+                    pending_cue = None
+                else:
+                    if active_round == "initial_plural":
+                        pass
+                    elif active_round is not None and norm == last_mantra_norm:
+                        pass
+                    else:
+                        warnings.append(
+                            f"Output line {spoken_line_no}: mantra appears without a preceding repetition cue "
+                            "(add a cue such as 'Repeat after me.' before it)."
+                        )
+                seen_mantras_in_section.add(norm)
+                last_mantra_norm = norm
+            elif pending_cue is not None:
+                # Immediately follows a repetition cue, so the listener will treat it as a mantra.
+                role = "mantra"
+                norm = _norm_phrase(line)
+                warnings.append(
+                    f"Output line {spoken_line_no}: line after repetition cue is not in first person ('I'/'my'): '{line}'."
+                )
+                if pending_cue == "continuation" and norm not in seen_mantras_in_section:
+                    warnings.append(
+                        f"Output line {spoken_line_no}: continuation cue used before this phrase was introduced."
+                    )
+                active_round = pending_cue
+                pending_cue = None
+                seen_mantras_in_section.add(norm)
+                last_mantra_norm = norm
+            else:
+                role = "narrator"
+                active_round = None
+                last_mantra_norm = None
+        else:
+            role = "narrator"
+            pending_cue = None
+            active_round = None
+            last_mantra_norm = None
+
+        # Emit trailing non-spoken block [i + 1 : j], normalizing or inserting pauses by role.
+        if role == "mantra":
+            expected = mantra_repetition_pause(line, current_speed)
+            words = len(_WORD_RE.findall(line))
+            spd_str = format_float(current_speed, keep_decimal=True)
+            exp_str = format_float(expected)
+            if not trailing_pause_offsets:
+                out.append(f"[pause {exp_str}]")
+                fixes.append(
+                    f"Output line {len(out)}: inserted mantra repetition pause [pause {exp_str}] "
+                    f"({words} word{'s' if words != 1 else ''} at speed {spd_str})."
+                )
+                for k in range(i + 1, j):
+                    m_tail_spd = SPEED_RE.match(lines[k])
+                    if m_tail_spd:
+                        current_speed = float(m_tail_spd.group(1))
+                    out.append(lines[k])
+            else:
+                first_pause = trailing_pause_offsets[0]
+                for k in range(i + 1, j):
+                    m_tail_spd = SPEED_RE.match(lines[k])
+                    if m_tail_spd:
+                        current_speed = float(m_tail_spd.group(1))
+                    if k == first_pause:
+                        m_p = PAUSE_RE.match(lines[k])
+                        assert m_p is not None
+                        actual = float(m_p.group(1))
+                        if abs(actual - expected) > 1e-6:
+                            out.append(f"[pause {exp_str}]")
+                            fixes.append(
+                                f"Output line {len(out)}: normalized mantra repetition pause "
+                                f"{format_float(actual)} -> {exp_str} "
+                                f"({words} word{'s' if words != 1 else ''} at speed {spd_str})."
+                            )
+                        else:
+                            out.append(lines[k])
+                    else:
+                        out.append(lines[k])
+        else:
+            max_allowed = MANTRA_CUE_PAUSE_MAX if role == "cue" else MANTRA_NARRATOR_PAUSE_MAX
+            for k in range(i + 1, j):
+                m_tail_spd = SPEED_RE.match(lines[k])
+                if m_tail_spd:
+                    current_speed = float(m_tail_spd.group(1))
+                m_p = PAUSE_RE.match(lines[k])
+                if m_p:
+                    actual = float(m_p.group(1))
+                    if actual > max_allowed + 1e-6:
+                        cap_str = format_float(max_allowed)
+                        out.append(f"[pause {cap_str}]")
+                        if role == "cue":
+                            fixes.append(
+                                f"Output line {len(out)}: shortened pre-mantra cue pause "
+                                f"{format_float(actual)} -> {cap_str}."
+                            )
+                        else:
+                            fixes.append(
+                                f"Output line {len(out)}: shortened non-mantra pause "
+                                f"{format_float(actual)} -> {cap_str} "
+                                "(long pauses are reserved for mantra repetition)."
+                            )
+                        continue
+                out.append(lines[k])
+
+        i = j
+
+    finish_section()
+    return out
 
 
 def is_known_tag(token: str) -> bool:
@@ -248,7 +584,10 @@ def split_long_line(text: str, line_no: int, fixes: list[str], warnings: list[st
     return parts
 
 
-def lint_script(content: str) -> tuple[str, list[str], list[str], list[str]]:
+def lint_script(
+    content: str,
+    style: str | None = None,
+) -> tuple[str, list[str], list[str], list[str]]:
     """
     Validate and auto-fix a hypnosis script.
     Returns: (fixed_content, fixes, warnings, errors)
@@ -415,6 +754,9 @@ def lint_script(content: str) -> tuple[str, list[str], list[str], list[str]]:
     while final_lines and final_lines[-1] == "":
         final_lines.pop()
 
+    if style and style.strip().lower() == "mantra" and not errors:
+        final_lines = _apply_mantra_lint(final_lines, fixes, warnings)
+
     fixed_content = "\n".join(final_lines) + ("\n" if final_lines else "")
     return fixed_content, fixes, warnings, errors
 
@@ -436,6 +778,12 @@ def main() -> int:
         action="store_true",
         help="Report issues without writing changes",
     )
+    parser.add_argument(
+        "--style",
+        choices=["classic", "mantra", "identity"],
+        default=None,
+        help="Optional session style for style-aware checks (e.g. mantra cue and pause rules)",
+    )
     args = parser.parse_args()
 
     if not args.script.exists():
@@ -443,7 +791,7 @@ def main() -> int:
         return 1
 
     original = args.script.read_text(encoding="utf-8")
-    fixed, fixes, warnings, errors = lint_script(original)
+    fixed, fixes, warnings, errors = lint_script(original, style=args.style)
 
     for f in fixes:
         print(f"[FIX] {f}")

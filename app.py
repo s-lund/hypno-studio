@@ -68,7 +68,7 @@ SESSION_STYLES: list[dict[str, str]] = [
     {
         "id": "mantra",
         "name": "Mantra & Affirmations",
-        "subtitle": "Repeat short affirmations with pauses between them.",
+        "subtitle": "Cued first-person affirmations with scaled repetition pauses.",
         "description": "Mantra & Affirmations",
         "placeholder": "What would you like to practice? For example, give me three simple mantras for staying calm before a presentation.",
     },
@@ -267,17 +267,10 @@ def try_parse_structured_brief(prompt_text: str) -> gen_mod.SessionBrief | None:
     if not ((has_sections_heading and has_h3) or h2_count >= 2):
         return None
 
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".md", encoding="utf-8", delete=False
-    ) as tmp:
-        tmp.write(prompt_text)
-        tmp_path = Path(tmp.name)
     try:
-        return gen_mod.parse_brief(tmp_path)
+        return gen_mod.parse_brief_text(prompt_text)
     except ValueError:
         return None
-    finally:
-        tmp_path.unlink(missing_ok=True)
 
 
 def sanitize_prompt_stem(raw_name: str) -> str:
@@ -289,6 +282,113 @@ def sanitize_prompt_stem(raw_name: str) -> str:
     if not cleaned or ".." in cleaned:
         raise HTTPException(status_code=400, detail="Prompt name cannot be empty.")
     return cleaned
+
+
+def sanitize_brief_stem(raw_name: str) -> str:
+    """Clean a user-supplied brief template name into a safe local .md filename stem."""
+    cleaned = INVALID_FILENAME_CHARS_RE.sub("_", raw_name.strip())
+    if cleaned.lower().endswith(".md"):
+        cleaned = cleaned[:-3]
+    cleaned = cleaned.strip(" .")
+    if not cleaned or ".." in cleaned:
+        raise HTTPException(status_code=400, detail="Template name cannot be empty.")
+    if len(cleaned) > 120:
+        raise HTTPException(status_code=400, detail="Template name must be 120 characters or fewer.")
+    if Path(cleaned).is_reserved():
+        raise HTTPException(status_code=400, detail="Choose a different template name.")
+    return cleaned
+
+
+def _validate_brief_filename(filename: str) -> str:
+    if (
+        not filename
+        or Path(filename).name != filename
+        or ".." in filename
+        or INVALID_FILENAME_CHARS_RE.search(filename)
+        or not filename.lower().endswith(".md")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid template filename.")
+    stem = filename[:-3].strip(" .")
+    if not stem or stem != filename[:-3] or Path(stem).is_reserved():
+        raise HTTPException(status_code=400, detail="Invalid template filename.")
+    return filename
+
+
+def _brief_entries_by_lower() -> tuple[dict[str, Path], dict[str, Path]]:
+    examples: dict[str, Path] = {}
+    if EXAMPLES_DIR.exists():
+        for path in EXAMPLES_DIR.glob("*.md"):
+            if path.is_file() and not path.is_symlink():
+                examples[path.name.lower()] = path
+    locals_: dict[str, Path] = {}
+    if BRIEFS_DIR.exists():
+        for path in BRIEFS_DIR.glob("*.md"):
+            if path.is_file() and not path.is_symlink():
+                locals_[path.name.lower()] = path
+    return examples, locals_
+
+
+def _brief_metadata(filename: str, path: Path, *, is_example: bool, has_local: bool) -> dict[str, Any]:
+    is_overridden = is_example and has_local
+    source = "override" if is_overridden else ("local" if has_local else "example")
+    try:
+        style = gen_mod.parse_brief_style(path)
+    except OSError:
+        style = None
+    return {
+        "filename": filename,
+        "stem": Path(filename).stem,
+        "size_bytes": path.stat().st_size,
+        "style": style,
+        "is_example": is_example,
+        "has_local": has_local,
+        "is_overridden": is_overridden,
+        "source": source,
+    }
+
+
+def list_briefs() -> list[dict[str, Any]]:
+    """Return merged shipped examples and local briefs with origin metadata."""
+    examples, locals_ = _brief_entries_by_lower()
+    items: list[dict[str, Any]] = []
+    for key in sorted(examples.keys() | locals_.keys()):
+        ex = examples.get(key)
+        loc = locals_.get(key)
+        active = loc or ex
+        assert active is not None
+        canonical = ex.name if ex is not None else active.name
+        items.append(_brief_metadata(canonical, active, is_example=ex is not None, has_local=loc is not None))
+    return items
+
+
+def _write_local_brief(filename: str, content: str) -> Path:
+    """Atomically write a brief strictly inside gitignored BRIEFS_DIR (never EXAMPLES_DIR)."""
+    if not content.strip():
+        raise HTTPException(status_code=400, detail="Template content cannot be empty.")
+    BRIEFS_DIR.mkdir(parents=True, exist_ok=True)
+    root = BRIEFS_DIR.resolve()
+    if EXAMPLES_DIR.exists() and root == EXAMPLES_DIR.resolve():
+        raise HTTPException(status_code=500, detail="Invalid briefs storage directory.")
+    raw_target = BRIEFS_DIR / filename
+    if raw_target.is_symlink():
+        raise HTTPException(status_code=400, detail="Invalid template path.")
+    target = raw_target.resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid template path.") from exc
+    if target.parent != root:
+        raise HTTPException(status_code=400, detail="Invalid template path.")
+
+    normalized = content.replace("\r\n", "\n").rstrip() + "\n"
+    tmp_path = root / f".{target.stem}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp_path.write_text(normalized, encoding="utf-8")
+        tmp_path.replace(target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
 
 
 def _normalize_saved_prompt_payload(path: Path, data: dict[str, Any]) -> dict[str, Any]:
@@ -817,7 +917,7 @@ class PipelineManager:
             if req.auto_lint:
                 job.stage = "Linting generated script..."
                 job.emit("status", {"stage": job.stage, "log": "Running lint auto-fix on generated script..."})
-                fixed, fixes, warnings, errors = lint_mod.lint_script(final_script)
+                fixed, fixes, warnings, errors = lint_mod.lint_script(final_script, style=req.style)
                 final_script = fixed
                 lint_info = {
                     "fixes": fixes,
@@ -1709,6 +1809,7 @@ WritingJob = GenerateRequest | DevelopPromptRequest | ReviseScriptRequest | Scri
 
 class LintRequest(BaseModel):
     script: str
+    style: Literal["classic", "mantra", "identity"] | None = None
 
 
 class SaveScriptRequest(BaseModel):
@@ -1724,6 +1825,15 @@ class SavePromptRequest(PartSelection):
     mode: Literal["auto", "freeform", "brief"] = "auto"
     max_tokens: int = Field(default=3072, ge=256, le=8192)
     length: Literal["short", "standard", "long"] | None = None
+
+
+class CreateBriefRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    content: str = Field(..., min_length=1)
+
+
+class UpdateBriefRequest(BaseModel):
+    content: str = Field(..., min_length=1)
 
 
 class PickFolderRequest(BaseModel):
@@ -1870,7 +1980,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "session_styles": SESSION_STYLES,
             "session_parts": gen_mod.SESSION_PARTS,
             "saved_prompts": list_saved_prompts(),
-            "briefs": list_files_sorted(BRIEFS_DIR, ".md"),
+            "briefs": list_briefs(),
             "scripts": list_files_sorted(SCRIPTS_DIR, ".txt"),
         }
 
@@ -1911,10 +2021,13 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         path = gen_mod.resolve_prompt_path(style, variant == "compact")
         if not path.is_file():
             raise HTTPException(status_code=404, detail=f"System prompt file not found for {style}/{variant}.")
+        is_local = path.parent.resolve() == gen_mod.PROMPTS_DIR.resolve()
         return {
             "style": style,
             "variant": variant,
             "path": str(path),
+            "filename": path.name,
+            "source": "local" if is_local else "default",
             "content": path.read_text(encoding="utf-8"),
         }
 
@@ -1927,7 +2040,14 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             raise HTTPException(400, "Invalid local prompt path.")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(req.content.rstrip() + "\n", encoding="utf-8")
-        return {"saved": True, "style": req.style, "variant": req.variant, "path": str(path)}
+        return {
+            "saved": True,
+            "style": req.style,
+            "variant": req.variant,
+            "path": str(path),
+            "filename": path.name,
+            "source": "local",
+        }
 
     @application.get("/api/prompts")
     def api_list_prompts() -> dict[str, Any]:
@@ -2007,13 +2127,131 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             "prompts": list_saved_prompts(),
         }
 
+    @application.get("/api/briefs")
+    def api_list_briefs() -> dict[str, Any]:
+        return {"briefs": list_briefs()}
+
     @application.get("/api/briefs/{filename}")
     def api_load_brief(filename: str) -> dict[str, Any]:
         path = resolve_safe_child(BRIEFS_DIR, filename, example_suffix=".md")
+        if path.suffix.lower() != ".md" or path.is_symlink():
+            raise HTTPException(status_code=400, detail="Invalid template filename.")
+        examples, locals_ = _brief_entries_by_lower()
+        key = path.name.lower()
+        ex = examples.get(key)
+        loc = locals_.get(key)
+        canonical = ex.name if ex is not None else path.name
+        is_example = ex is not None
+        has_local = loc is not None
+        is_overridden = is_example and has_local
+        content = path.read_text(encoding="utf-8")
         return {
-            "filename": path.name,
-            "stem": path.stem,
-            "content": path.read_text(encoding="utf-8"),
+            "filename": canonical,
+            "stem": Path(canonical).stem,
+            "content": content,
+            "style": gen_mod.parse_brief_style(content),
+            "is_example": is_example,
+            "has_local": has_local,
+            "is_overridden": is_overridden,
+            "source": "override" if is_overridden else ("local" if has_local else "example"),
+        }
+
+    @application.post("/api/briefs")
+    def api_create_brief(req: CreateBriefRequest) -> dict[str, Any]:
+        stem = sanitize_brief_stem(req.name)
+        filename = f"{stem}.md"
+        examples, locals_ = _brief_entries_by_lower()
+        key = filename.lower()
+        if key in examples or key in locals_:
+            existing = (examples.get(key) or locals_[key]).name
+            raise HTTPException(
+                status_code=409,
+                detail=f"A template named '{existing}' already exists. Choose a different name or edit it directly.",
+            )
+        target = _write_local_brief(filename, req.content)
+        content = target.read_text(encoding="utf-8")
+        return {
+            "saved": True,
+            "filename": target.name,
+            "stem": target.stem,
+            "content": content,
+            "style": gen_mod.parse_brief_style(content),
+            "is_example": False,
+            "has_local": True,
+            "is_overridden": False,
+            "source": "local",
+            "briefs": list_briefs(),
+        }
+
+    @application.put("/api/briefs/{filename}")
+    def api_update_brief(filename: str, req: UpdateBriefRequest) -> dict[str, Any]:
+        _validate_brief_filename(filename)
+        examples, locals_ = _brief_entries_by_lower()
+        key = filename.lower()
+        if key not in examples and key not in locals_:
+            raise HTTPException(status_code=404, detail=f"Template not found: {filename}")
+        ex = examples.get(key)
+        canonical = ex.name if ex is not None else locals_[key].name
+        target = _write_local_brief(canonical, req.content)
+        content = target.read_text(encoding="utf-8")
+        is_example = ex is not None
+        return {
+            "saved": True,
+            "filename": canonical,
+            "stem": Path(canonical).stem,
+            "content": content,
+            "style": gen_mod.parse_brief_style(content),
+            "is_example": is_example,
+            "has_local": True,
+            "is_overridden": is_example,
+            "source": "override" if is_example else "local",
+            "briefs": list_briefs(),
+        }
+
+    @application.delete("/api/briefs/{filename}")
+    def api_delete_brief(filename: str) -> dict[str, Any]:
+        _validate_brief_filename(filename)
+        examples, locals_ = _brief_entries_by_lower()
+        key = filename.lower()
+        ex = examples.get(key)
+        loc = locals_.get(key)
+        if loc is None:
+            if ex is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Built-in example templates cannot be deleted. Edit it first to save a local override.",
+                )
+            raise HTTPException(status_code=404, detail=f"Template not found: {filename}")
+        root = BRIEFS_DIR.resolve()
+        if loc.is_symlink():
+            raise HTTPException(status_code=400, detail="Invalid template path.")
+        resolved_loc = loc.resolve()
+        try:
+            resolved_loc.relative_to(root)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid template path.") from exc
+        resolved_loc.unlink()
+        if ex is not None:
+            content = ex.read_text(encoding="utf-8")
+            return {
+                "deleted": False,
+                "reset": True,
+                "filename": ex.name,
+                "stem": ex.stem,
+                "content": content,
+                "style": gen_mod.parse_brief_style(content),
+                "is_example": True,
+                "has_local": False,
+                "is_overridden": False,
+                "source": "example",
+                "briefs": list_briefs(),
+            }
+        return {
+            "deleted": True,
+            "reset": False,
+            "filename": loc.name,
+            "stem": loc.stem,
+            "briefs": list_briefs(),
         }
 
     @application.get("/api/scripts/{filename}")
@@ -2057,7 +2295,7 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
 
     @application.post("/api/lint")
     def api_lint(req: LintRequest) -> dict[str, Any]:
-        fixed, fixes, warnings, errors = lint_mod.lint_script(req.script)
+        fixed, fixes, warnings, errors = lint_mod.lint_script(req.script, style=req.style)
         return {
             "fixed_script": fixed,
             "changed": fixed != req.script,

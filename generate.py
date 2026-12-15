@@ -57,7 +57,7 @@ SessionPart = Literal["induction", "main", "awakener"]
 SESSION_PARTS: tuple[SessionPart, ...] = ("induction", "main", "awakener")
 MAIN_CONTENT = {
     "classic": "deepening, core suggestions and reinforcement",
-    "mantra": "first-person mantras with repetition cues and pauses for the listener",
+    "mantra": "explicitly cued first-person mantras ('I'/'my') with scaled repetition pauses only after each mantra, distinct from brief second-person narrator cues and praise",
     "identity": "rhythmic second-person 'you are' declarations without repetition cues",
 }
 
@@ -88,11 +88,27 @@ def parts_directive(parts: list[SessionPart], style: str) -> str:
     if parts == ["main"]:
         lines.append("Seamless chain mode. Omit the intro and outro.")
     if "induction" in parts:
-        lines.append("Induction: guide attention inward with breath and relaxation, settling into focused calm.")
+        if style == "mantra":
+            lines.append("Induction: settle into relaxed, awake attention and introduce the rhythm of repetition, keeping narrator pauses brief (2s max).")
+        else:
+            lines.append("Induction: guide attention inward with breath and relaxation, settling into focused calm.")
     else:
-        lines.append("Omit induction, greetings, framing and priming. Begin directly in the first selected part.")
+        if style == "mantra":
+            lines.append("Omit induction, greetings, framing and priming. Begin directly in the first selected part, while still giving an explicit repetition cue before the first mantra.")
+        else:
+            lines.append("Omit induction, greetings, framing and priming. Begin directly in the first selected part.")
     if "main" in parts:
         lines.append(f"Main: {MAIN_CONTENT[style]}.")
+        if style == "mantra":
+            lines.append(
+                "Mantra cues & pacing: precede every new mantra round and the first occurrence of every new mantra "
+                "with an explicit repetition cue ('Repeat after me...', 'Say these words...') before speaking it, "
+                "reserving 'Say it again'/'Once more' for repeats; keep repeatable mantras strictly first-person "
+                "('I'/'my') without drifting into passive body narration; rely on natural line and blank-line gaps "
+                "for narrator flow (optional 1s cue beat, 2s max for a breath or round break) and place scaled "
+                "repetition pauses (2.5–8s, roughly 1s + 0.4s per word divided by speed) only directly after "
+                "repeatable mantras."
+            )
     else:
         lines.append("Omit the main material entirely, including suggestions, mantras and identity statements.")
     if "awakener" in parts:
@@ -186,13 +202,106 @@ class SessionBrief:
     title: str
     overall_notes: str
     sections: list[BriefSection]
+    style: str | None = None
 
 
-def parse_brief(path: Path) -> SessionBrief:
-    text = path.read_text(encoding="utf-8")
+_STYLE_ALIASES: dict[str, str] = {
+    "classic": "classic",
+    "trance": "classic",
+    "classic trance": "classic",
+    "mantra": "mantra",
+    "mantras": "mantra",
+    "mantra & affirmations": "mantra",
+    "mantra and affirmations": "mantra",
+    "identity": "identity",
+    "identity imprint": "identity",
+}
+_STYLE_META_RE = re.compile(r"^\s*[-*]?\s*(?:session\s+)?style\s*[:=]\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def normalize_session_style(raw: str | None) -> str | None:
+    """Map a session style label or ID to a canonical SESSION_STYLES key, or None."""
+    if not raw:
+        return None
+    cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", raw.strip()).strip().strip("\"'`")
+    cleaned = re.sub(r"\s+", " ", cleaned).lower()
+    return _STYLE_ALIASES.get(cleaned)
+
+
+def _split_frontmatter(lines: list[str]) -> tuple[str | None, list[str]]:
+    """Strip optional YAML frontmatter and extract its session style if present."""
+    if not lines or lines[0].strip() != "---":
+        return None, lines
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None, lines
+    style: str | None = None
+    for fm_line in lines[1:end_idx]:
+        m_style = _STYLE_META_RE.match(fm_line)
+        if m_style:
+            candidate = normalize_session_style(m_style.group(1))
+            if candidate and style is None:
+                style = candidate
+    return style, lines[end_idx + 1 :]
+
+
+def _clean_overall_notes(lines: list[str]) -> str:
+    """Drop empty headings left behind after stripping header metadata."""
+    cleaned = "\n".join(lines).strip()
+    if not cleaned:
+        return ""
+    nonempty = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if nonempty and all(re.match(r"^##\s+", ln) for ln in nonempty):
+        return ""
+    return cleaned
+
+
+def strip_brief_metadata(text: str) -> str:
+    """Remove session-style frontmatter or header lines from brief/prompt text."""
     lines = text.splitlines()
+    _, body_lines = _split_frontmatter(lines)
+    kept: list[str] = []
+    in_sections = False
+    for line in body_lines:
+        stripped = line.strip()
+        if re.match(r"^##\s+sections?\b", stripped, re.IGNORECASE):
+            in_sections = True
+        if not in_sections:
+            m_style = _STYLE_META_RE.match(line)
+            if m_style and normalize_session_style(m_style.group(1)) is not None:
+                continue
+        kept.append(line)
+    return "\n".join(kept).strip()
 
-    title = path.stem.replace("_", " ").title()
+
+def parse_brief_style(source: str | Path) -> str | None:
+    """Extract the intended Session style declared in a brief's frontmatter or header."""
+    text = source.read_text(encoding="utf-8") if isinstance(source, Path) else source
+    lines = text.splitlines()
+    style, body_lines = _split_frontmatter(lines)
+    if style is not None:
+        return style
+    for line in body_lines:
+        stripped = line.strip()
+        if re.match(r"^##\s+sections?\b", stripped, re.IGNORECASE):
+            break
+        m_style = _STYLE_META_RE.match(line)
+        if m_style:
+            candidate = normalize_session_style(m_style.group(1))
+            if candidate is not None:
+                return candidate
+    return None
+
+
+def parse_brief_text(text: str, default_title: str = "Session", source_label: str = "brief") -> SessionBrief:
+    raw_lines = text.splitlines()
+    style, lines = _split_frontmatter(raw_lines)
+
+    title = default_title
     overall_lines: list[str] = []
     sections: list[BriefSection] = []
 
@@ -263,6 +372,13 @@ def parse_brief(path: Path) -> SessionBrief:
         if in_sections and current_name is not None:
             current_body.append(line)
         else:
+            m_style = _STYLE_META_RE.match(line)
+            if m_style:
+                candidate = normalize_session_style(m_style.group(1))
+                if candidate is not None:
+                    if style is None:
+                        style = candidate
+                    continue
             overall_lines.append(line)
 
     flush_section()
@@ -282,16 +398,28 @@ def parse_brief(path: Path) -> SessionBrief:
             if current_name is not None:
                 current_body.append(line)
             else:
+                m_style = _STYLE_META_RE.match(line)
+                if m_style:
+                    candidate = normalize_session_style(m_style.group(1))
+                    if candidate is not None:
+                        if style is None:
+                            style = candidate
+                        continue
                 overall_lines.append(line)
         flush_section()
 
     if not sections:
         raise ValueError(
-            f"No sections found in brief {path}. Add '## Sections' with '### <section name>' headings."
+            f"No sections found in brief {source_label}. Add '## Sections' with '### <section name>' headings."
         )
 
-    overall_notes = "\n".join(overall_lines).strip()
-    return SessionBrief(title=title, overall_notes=overall_notes, sections=sections)
+    overall_notes = _clean_overall_notes(overall_lines)
+    return SessionBrief(title=title, overall_notes=overall_notes, sections=sections, style=style)
+
+
+def parse_brief(path: Path) -> SessionBrief:
+    text = path.read_text(encoding="utf-8")
+    return parse_brief_text(text, default_title=path.stem.replace("_", " ").title(), source_label=str(path))
 
 
 def wait_for_server(base_url: str, timeout_s: float = 180.0, poll_interval: float = 2.0) -> None:
@@ -386,7 +514,7 @@ def apply_brief_options(
         )
         for s in sections
     ]
-    return SessionBrief(title=brief.title, overall_notes=brief.overall_notes, sections=scaled)
+    return SessionBrief(title=brief.title, overall_notes=brief.overall_notes, sections=scaled, style=brief.style)
 
 
 Expansion = Literal["light", "balanced", "creative"]
@@ -405,6 +533,9 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
     system = (
         "You are a creative editor planning a narrated session for one speaker. "
         "Return only a standalone writing prompt for a scriptwriter, in the language of the notes. "
+        "Focus on session-specific topic, imagery, themes and content goals. "
+        "The scriptwriter's system prompt already defines the speaker persona, perspective rules, "
+        "and TTS delivery tags or speed and pause mechanics — do not repeat those rules in the notes. "
         "The listener hears a spoken voice. Describe how the narrator should evoke any sounds "
         "and imagery through words and pacing. Leave out audio production instructions. "
         "Never write the spoken script, delivery tags, a preamble, commentary or code fences. "
@@ -414,9 +545,12 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
     )
     if structured:
         system += (
-            " Write a Markdown brief with '# Session Brief: <title>', '## Overall Tone and Notes', "
+            " Write a Markdown brief with '# Session Brief: <title>', "
+            f"'Session style: {style}' on the next line, '## Overall Tone and Notes', "
             "'## Sections', then '### <name>' per section, each with '- Target words: <number>' "
-            "and '- Instructions: <details>'. Preserve existing section names and word targets "
+            "and '- Instructions: <details>'. Keep notes and section instructions focused on topic, "
+            "imagery and section goals — never include [style: ...], [speed ...], [pause ...] tags "
+            "or global persona definitions. Preserve existing section names and word targets "
             "unless directed otherwise. New sections should total about 550 words before length scaling."
         )
     else:
@@ -427,14 +561,15 @@ def build_development_prompts(prompt: str, directions: str, style: str, length_k
         )
     styles = {
         "classic": "classic guided trance with relaxation and suggestions",
-        "mantra": "mantras and short affirmations with pauses for repetition",
+        "mantra": "first-person mantras with explicit repetition cues and scaled pauses for repetition",
         "identity": "identity statements addressed to 'you', without asking for repetition",
     }
+    clean_notes = strip_brief_metadata(prompt)
     user = f"Session style: {styles[style]}. Length: {length_key}."
     user += "\n" + parts_directive(resolve_parts(parts, no_intro_outro), style)
     if structured:
         user += "\nPrefix each section heading with its part name. Preserve only selected sections."
-    user += f"\n\nNotes:\n{prompt.strip()}"
+    user += f"\n\nNotes:\n{clean_notes}"
     if directions.strip():
         user += f"\n\nNew directions:\n{directions.strip()}"
     if not structured:
@@ -481,7 +616,7 @@ def build_freeform_user_prompt(
     norm_style = style.strip().lower() if style else "classic"
 
     lines = [
-        prompt.strip(),
+        strip_brief_metadata(prompt),
         "",
         "[Length & Structure Directive]",
         (
@@ -522,6 +657,9 @@ def build_long_outline_prompts(
         "using exact headings '# Session Brief: <Title>', '## Overall Tone and Notes', and "
         "'## Sections' with '### <section name>' subsections. Each subsection must include "
         "'- Target words: <number>' and '- Instructions: <2-4 concrete sentences expanding on the user prompt>'. "
+        "Focus only on session-specific topic, imagery, themes and section goals. "
+        "The scriptwriter's system prompt already handles speaker persona, perspective rules, "
+        "and TTS delivery tags or speed and pause mechanics — do not repeat those rules. "
         "Do not write any script lines or tags; write only the planning brief."
     )
     planner_user = (
@@ -530,7 +668,7 @@ def build_long_outline_prompts(
         f"{parts_directive(selected, norm_style)}\nUse these exact headings in order: {arc_hint}.\n"
         "Actively fill in the blanks: invent complementary sensory imagery, concrete psychological angles, "
         "and distinct escalating themes across sections so they build naturally without repeating each other.\n\n"
-        f"User prompt:\n{prompt.strip()}"
+        f"User prompt:\n{strip_brief_metadata(prompt)}"
     )
     return planner_system, planner_user
 
@@ -543,26 +681,26 @@ def build_fallback_long_brief(
 ) -> SessionBrief:
     """Deterministic fallback multi-section brief totaling ~1150 words when outline parsing fails."""
     norm_style = style.strip().lower() if style else "classic"
-    clean_prompt = prompt.strip()
+    clean_prompt = strip_brief_metadata(prompt)
     selected = resolve_parts(parts, no_intro_outro)
 
     if norm_style == "mantra":
         core = [
-            BriefSection("mantra cycle one", 290, f"Introduce two core first-person mantras derived from the brief ({clean_prompt}), leaving [pause 4] after each mantra and giving the listener time to practice."),
-            BriefSection("mantra cycle two", 300, f"Offer two more mantras about ({clean_prompt}) and connect them to familiar situations."),
-            BriefSection("reinforcement", 290, f"Return to the key themes of ({clean_prompt}) at [speed 0.8] and leave space to repeat them."),
-            BriefSection("deep echo", 270, f"Close the core flow (or deepen the final round) with calm, assured repetition around ({clean_prompt}) so the phrases linger automatically."),
+            BriefSection("mantra cycle one", 290, f"Explicitly cue the listener before introducing two core first-person mantras derived from the topic ({clean_prompt}), building smoothly from the main theme without drifting into passive body narration."),
+            BriefSection("mantra cycle two", 300, f"Explicitly cue each new first-person mantra as you offer two fresh mantras exploring another angle of ({clean_prompt}) and connect them to familiar everyday situations."),
+            BriefSection("reinforcement", 290, f"Cue each repetition round clearly as you return to the key first-person mantras of ({clean_prompt}) with deeper, steadier focus so the ideas sink in naturally."),
+            BriefSection("deep echo", 270, f"Lead the final cued mantra round bringing the central first-person phrases of ({clean_prompt}) together calmly so the mindset lingers easily afterward."),
         ]
     elif norm_style == "identity":
         core = [
-            BriefSection("identity foundation", 290, f"Begin defining the listener directly in second person ('you are...', 'your mind is...') based on: {clean_prompt}. No repetition cues."),
-            BriefSection("identity practice", 300, f"Vary the rhythm of the second-person phrases about: {clean_prompt}."),
-            BriefSection("behavioral imprint", 290, f"Describe concrete everyday actions tied to: {clean_prompt}, with tight [pause 1.5]–[pause 2.5] cadence."),
-            BriefSection("deep reinforcement", 270, f"Revisit the main traits at [speed 0.8] and suggest how to practice them."),
+            BriefSection("identity foundation", 290, f"Establish the core qualities and mindset around: {clean_prompt}."),
+            BriefSection("identity practice", 300, f"Explore varied angles and everyday situations that embody: {clean_prompt}."),
+            BriefSection("behavioral imprint", 290, f"Connect concrete everyday actions and reflexes to: {clean_prompt}."),
+            BriefSection("deep reinforcement", 270, f"Bring the main traits of ({clean_prompt}) together into a steady, lasting sense of self."),
         ]
     else:
         core = [
-            BriefSection("deepener", 280, f"Guide a slow, unhurried deepening descent (e.g. staircase or waves of warmth) preparing the listener for: {clean_prompt}."),
+            BriefSection("deepener", 280, f"Guide a slow, unhurried deepening descent (such as a quiet staircase or waves of warmth) preparing the listener for: {clean_prompt}."),
             BriefSection("core suggestions one", 300, f"Introduce the primary hypnotic suggestions around: {clean_prompt}, using vivid sensory imagery and unhurried pacing."),
             BriefSection("core suggestions two", 300, f"Approach ({clean_prompt}) from fresh angles, layering emotional ease, mental quiet, and steady attention."),
             BriefSection("reinforcement", 270, f"Connect ({clean_prompt}) to a small, realistic habit the listener can practice."),
@@ -571,7 +709,12 @@ def build_fallback_long_brief(
     sections = []
     if "induction" in selected:
         if "main" in selected:
-            sections.append(BriefSection("induction", 200, "Settle the listener into relaxed, focused attention."))
+            induction_instr = (
+                "Settle the listener into relaxed, awake attention and introduce the rhythm of repetition."
+                if norm_style == "mantra"
+                else "Settle the listener into relaxed, focused attention."
+            )
+            sections.append(BriefSection("induction", 200, induction_instr))
         else:
             sections.extend([
                 BriefSection("induction - settling", 350, "Find a comfortable position and notice the breath."),
@@ -589,7 +732,7 @@ def build_fallback_long_brief(
                 BriefSection("awakener - movement", 400, "Gradually notice the room and invite gentle movement."),
             ])
         sections.append(BriefSection("awakener", 160 if "main" in selected else 350,
-                                     "Count up from one to five at [speed 1.0], returning to full alertness."))
+                                     "Count up from one to five, returning smoothly to clear, comfortable alertness."))
 
     # The length preset applies to the whole selected piece, even for one part.
     scale = 1150 / sum(s.target_words for s in sections)
@@ -600,6 +743,7 @@ def build_fallback_long_brief(
         title="Extended Session",
         overall_notes=f"User prompt:\n{clean_prompt}",
         sections=sections,
+        style=norm_style,
     )
 
 
@@ -626,6 +770,13 @@ def build_section_user_prompt(
     context.append(parts_directive(selected, style))
     context.append(f"Write only this section of the {section_part(section.name)} part. "
                    "Do not include material from other parts, even if the notes request it.")
+    if style == "mantra" and section_part(section.name) == "main":
+        context.append(
+            "Make this mantra section self-contained for the listener: give an explicit repetition cue before "
+            "each new first-person ('I'/'my') mantra, use continuation cues ('Say it again...') only after a "
+            "mantra is introduced, and place scaled [pause 2.5]–[pause 8] repetition windows only after "
+            "repeatable mantras (no [pause 3]+ on narrator lines)."
+        )
     if section_index < total_sections - 1:
         context.append("Leave the session open. No closing or final wake-up yet.")
 
@@ -741,7 +892,7 @@ def generate_script(
     brief_path: Path,
     output_path: Path,
     base_url: str = "http://127.0.0.1:8080",
-    style: str = "classic",
+    style: str | None = None,
     use_compact_prompt: bool = False,
     only_sections: list[str] | None = None,
     server_timeout: float = 180.0,
@@ -751,9 +902,11 @@ def generate_script(
     no_intro_outro: bool = False,
     parts: list[SessionPart] | None = None,
 ) -> Path:
-    prompt_path = resolve_prompt_path(style=style, use_compact_prompt=use_compact_prompt)
+    parsed_brief = parse_brief(brief_path)
+    effective_style = style or parsed_brief.style or "classic"
+    prompt_path = resolve_prompt_path(style=effective_style, use_compact_prompt=use_compact_prompt)
     system_prompt = prompt_path.read_text(encoding="utf-8").strip()
-    brief = apply_brief_options(parse_brief(brief_path), length_key=length, no_intro_outro=no_intro_outro, parts=parts)
+    brief = apply_brief_options(parsed_brief, length_key=length, no_intro_outro=no_intro_outro, parts=parts)
 
     selected_sections = brief.sections
     if only_sections:
@@ -780,7 +933,7 @@ def generate_script(
             total_sections=len(selected_sections),
             prior_sections=generated,
             parts=selected_parts,
-            style=style,
+            style=effective_style,
         )
 
         section_text: str | None = None
@@ -859,8 +1012,8 @@ def main() -> int:
     parser.add_argument(
         "--style",
         choices=list(SESSION_STYLES),
-        default="classic",
-        help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements)",
+        default=None,
+        help="Session style: classic (guided trance), mantra (framing & repetition), or identity ('you are' statements). Defaults to the brief's Session style header, or classic.",
     )
     parser.add_argument(
         "--length",
@@ -915,8 +1068,9 @@ def main() -> int:
         return 1
 
     parts = ["main"] if args.no_intro_outro else args.parts
+    effective_style = args.style or parse_brief_style(args.brief) or "classic"
     try:
-        output_path = args.output or (SCRIPTS_DIR / default_script_name(args.brief, args.style, parts))
+        output_path = args.output or (SCRIPTS_DIR / default_script_name(args.brief, effective_style, parts))
     except ValueError as exc:
         parser.error(str(exc))
     only_sections: list[str] | None = None
@@ -930,7 +1084,7 @@ def main() -> int:
             brief_path=args.brief,
             output_path=output_path,
             base_url=args.base_url,
-            style=args.style,
+            style=effective_style,
             use_compact_prompt=args.compact,
             only_sections=only_sections,
             server_timeout=args.timeout,

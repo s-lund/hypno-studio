@@ -191,6 +191,112 @@ class TestHelpers(unittest.TestCase):
             for sec in fb_chain.sections:
                 self.assertFalse(gen_mod.is_intro_or_outro_section(sec.name))
 
+    def test_brief_style_metadata_parsing_stripping_and_prompt_builders(self) -> None:
+        morning = gen_mod.parse_brief(ROOT / "examples" / "morning_pause.md")
+        self.assertEqual(morning.style, "classic")
+        self.assertNotIn("Session style:", morning.overall_notes)
+
+        daily = gen_mod.parse_brief(ROOT / "examples" / "daily_focus.md")
+        self.assertEqual(daily.style, "mantra")
+        self.assertNotIn("Session style:", daily.overall_notes)
+        self.assertNotIn("[pause", daily.overall_notes)
+        for sec in daily.sections:
+            self.assertNotIn("[pause", sec.instructions)
+            self.assertNotIn("[speed", sec.instructions)
+
+        # YAML frontmatter style extracted and stripped completely from overall_notes
+        fm_brief = gen_mod.parse_brief_text(
+            "---\nstyle: identity\n---\n\n# Session Brief: Steady Mind\n\n"
+            "## Overall Tone and Notes\nGrounded in daily work.\n\n"
+            "## Sections\n### main\n- Target words: 120\n- Instructions: Focus on calm focus.\n"
+        )
+        self.assertEqual(fm_brief.style, "identity")
+        self.assertEqual(fm_brief.title, "Session Brief: Steady Mind")
+        self.assertNotIn("---", fm_brief.overall_notes)
+        self.assertNotIn("identity", fm_brief.overall_notes)
+        self.assertIn("Grounded in daily work.", fm_brief.overall_notes)
+
+        # Legacy "- Style: Mantra & Affirmations (...)" stripped, while unrelated prose "- Style: poetic" is kept
+        legacy = gen_mod.parse_brief_text(
+            "# Session Brief: Legacy\n\n## Overall Tone and Notes\n"
+            "- Style: Mantra & Affirmations (subconscious framing)\n"
+            "- Theme: Quiet focus.\n\n## Sections\n### main\n- Instructions: Keep it simple.\n"
+        )
+        self.assertEqual(legacy.style, "mantra")
+        self.assertNotIn("Mantra & Affirmations", legacy.overall_notes)
+        self.assertIn("Quiet focus.", legacy.overall_notes)
+
+        prose_style = gen_mod.parse_brief_text(
+            "# Session Brief: Poetic\n\n## Overall Tone and Notes\n"
+            "- Style: poetic watercolor imagery\n\n## Sections\n### main\n- Instructions: Walk by a river.\n"
+        )
+        self.assertIsNone(prose_style.style)
+        self.assertIn("poetic watercolor imagery", prose_style.overall_notes)
+
+        # Empty Overall Tone heading after stripping metadata becomes empty overall_notes
+        empty_notes = gen_mod.parse_brief_text(
+            "# Session Brief: Bare\n\n## Overall Tone and Notes\nSession style: classic\n\n"
+            "## Sections\n### main\n- Instructions: Quiet lake.\n"
+        )
+        self.assertEqual(empty_notes.style, "classic")
+        self.assertEqual(empty_notes.overall_notes, "")
+
+        # Fallback H2 sections format also extracts and strips style
+        fallback_h2 = gen_mod.parse_brief_text(
+            "# Session Brief: Simple\nSession style: identity\n\n## induction\nBreathe.\n\n## main\nStay steady.\n"
+        )
+        self.assertEqual(fallback_h2.style, "identity")
+        self.assertEqual(fallback_h2.overall_notes, "")
+        self.assertEqual(gen_mod.apply_brief_options(fallback_h2, length_key="short").style, "identity")
+
+        # Fallback long brief and prompt builders stay free of TTS tag mechanics and strip stale style headers
+        for style in gen_mod.SESSION_STYLES:
+            fb = gen_mod.build_fallback_long_brief("Session style: mantra\nCalm morning.", style=style)
+            self.assertEqual(fb.style, style)
+            self.assertNotIn("Session style:", fb.overall_notes)
+            for sec in fb.sections:
+                self.assertNotIn("[pause", sec.instructions)
+                self.assertNotIn("[speed", sec.instructions)
+                self.assertNotIn("[style:", sec.instructions)
+
+        dev_sys, dev_user = gen_mod.build_development_prompts(
+            "# Session Brief: Old\nSession style: classic\n\n## Sections\n### main\nQuiet rain.",
+            "",
+            style="identity",
+            length_key="standard",
+            no_intro_outro=False,
+            structured=True,
+        )
+        self.assertIn("Session style: identity", dev_sys)
+        self.assertIn("system prompt already defines", dev_sys)
+        self.assertNotIn("Session style: classic", dev_user)
+
+        plan_sys, plan_user = gen_mod.build_long_outline_prompts("Session style: classic\nQuiet rain.", style="mantra")
+        self.assertIn("system prompt already handles", plan_sys)
+        self.assertNotIn("Session style: classic", plan_user)
+
+        # CLI generate_script uses brief's declared style when style is omitted, and lets explicit style override
+        with tempfile.TemporaryDirectory() as td:
+            brief_path = Path(td) / "focus.md"
+            brief_path.write_text(
+                "# Session Brief: Focus\nSession style: mantra\n\n## Sections\n### main\n- Target words: 80\n- Instructions: Focus.\n",
+                encoding="utf-8",
+            )
+            out_path = Path(td) / "out.txt"
+            captured_sys: list[str] = []
+
+            def fake_stream(base_url, system_prompt, user_prompt, max_tokens, enable_thinking=False, echo_stream=False):
+                captured_sys.append(system_prompt)
+                return "# main\n[style: Clear voice.]\n[speed 0.9]\nI stay calm.\n[pause 3]\n", 1, 0.1
+
+            with mock.patch.object(gen_mod, "wait_for_server"), \
+                 mock.patch.object(gen_mod, "stream_section", side_effect=fake_stream), \
+                 mock.patch.object(gen_mod, "PROMPTS_DIR", Path(td) / "no_prompts"):
+                gen_mod.generate_script(brief_path, out_path, style=None)
+                self.assertIn("first-person", captured_sys[-1])
+                gen_mod.generate_script(brief_path, out_path, style="identity")
+                self.assertIn("you are", captured_sys[-1])
+
 
 class TestAppAPI(unittest.TestCase):
     def setUp(self) -> None:
@@ -359,29 +465,205 @@ class TestAppAPI(unittest.TestCase):
                         self.assertEqual(default.parent, ROOT / "defaults")
                         original = default.read_text(encoding="utf-8")
                         url = "/api/system-prompt"
-                        self.assertEqual(self.client.get(url, params=params).json()["content"], original)
+                        before = self.client.get(url, params=params).json()
+                        self.assertEqual(before["content"], original)
+                        self.assertEqual(before["source"], "default")
+                        self.assertEqual(before["filename"], default.name)
                         value = f"Local {style} {variant}"
                         saved = self.client.put(url, json=dict(params, content=value))
                         self.assertEqual(saved.status_code, 200)
+                        self.assertEqual(saved.json()["source"], "local")
+                        self.assertEqual(saved.json()["filename"], default.name)
                         override = gen_mod.resolve_prompt_path(style, compact)
                         self.assertEqual(override, prompts / default.name)
                         self.assertEqual(override.read_text(encoding="utf-8"), value + "\n")
-                        self.assertEqual(self.client.get(url, params=params).json()["content"], value + "\n")
+                        after = self.client.get(url, params=params).json()
+                        self.assertEqual(after["content"], value + "\n")
+                        self.assertEqual(after["source"], "local")
                         self.assertEqual(default.read_text(encoding="utf-8"), original)
                 self.assertEqual(self.client.get("/api/system-prompt?style=invalid").status_code, 422)
 
     def test_load_brief_and_path_traversal_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(app_mod, "BRIEFS_DIR", Path(td)):
             url = "/api/briefs/morning_pause.md"
-            self.assertIn("Morning Pause", self.client.get(url).json()["content"])
-            (Path(td) / "morning_pause.md").write_text("Local brief", encoding="utf-8")
-            self.assertEqual(self.client.get(url).json()["content"], "Local brief")
+            loaded = self.client.get(url).json()
+            self.assertIn("Morning Pause", loaded["content"])
+            self.assertEqual(loaded["style"], "classic")
+            self.assertEqual(self.client.get("/api/briefs/daily_focus.md").json()["style"], "mantra")
+            (Path(td) / "morning_pause.md").write_text("Session style: identity\nLocal brief", encoding="utf-8")
+            override = self.client.get(url).json()
+            self.assertEqual(override["content"], "Session style: identity\nLocal brief")
+            self.assertEqual(override["style"], "identity")
             names = [entry["filename"] for entry in app_mod.list_files_sorted(Path(td), ".md")]
             self.assertEqual(names.count("morning_pause.md"), 1)
             self.assertEqual(self.client.get("/api/briefs/voice_check.txt").status_code, 404)
 
         r_bad = self.client.get("/api/briefs/..%5CREADME.md")
         self.assertEqual(r_bad.status_code, 400)
+
+    def test_brief_generation_strips_style_header_from_llm_prompt(self) -> None:
+        brief = (ROOT / "examples" / "daily_focus.md").read_text(encoding="utf-8")
+        body = dict(
+            prompt=brief,
+            parts=["main"],
+            system_prompt="IDENTITY SYSTEM PROMPT",
+            style="identity",
+            llm="qwen4",
+            profile="speed",
+        )
+        _, calls = self.writing_job("/api/generate", body, "# main\nYou are steady and focused.")
+        self.assertGreaterEqual(len(calls), 1)
+        for call in calls:
+            self.assertNotIn("Session style:", call["user_prompt"])
+            self.assertEqual(call["system_prompt"], "IDENTITY SYSTEM PROMPT")
+
+    def test_brief_templates_crud_override_reset_and_privacy(self) -> None:
+        example_path = ROOT / "examples" / "morning_pause.md"
+        original_example = example_path.read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            briefs_dir = Path(td) / "briefs"
+            with mock.patch.object(app_mod, "BRIEFS_DIR", briefs_dir), \
+                 mock.patch.object(self.mgr, "get_vram", return_value=None), \
+                 mock.patch.object(self.mgr, "is_llm_running", return_value=False):
+                # Built-in examples appear with example metadata
+                r_list = self.client.get("/api/briefs")
+                self.assertEqual(r_list.status_code, 200)
+                by_name = {b["filename"]: b for b in r_list.json()["briefs"]}
+                self.assertIn("morning_pause.md", by_name)
+                self.assertEqual(by_name["morning_pause.md"]["source"], "example")
+                self.assertTrue(by_name["morning_pause.md"]["is_example"])
+                self.assertFalse(by_name["morning_pause.md"]["has_local"])
+                self.assertFalse(by_name["morning_pause.md"]["is_overridden"])
+
+                # Status mirrors list_briefs metadata
+                r_status = self.client.get("/api/status")
+                self.assertEqual(r_status.status_code, 200)
+                status_briefs = {b["filename"]: b for b in r_status.json()["briefs"]}
+                self.assertEqual(status_briefs["morning_pause.md"]["source"], "example")
+
+                # Create a new custom template strictly in gitignored BRIEFS_DIR
+                r_create = self.client.post(
+                    "/api/briefs",
+                    json={"name": "evening_rain.md", "content": "# Session Brief: Evening Rain\n\n## Sections\n### main\nSoft rain."},
+                )
+                self.assertEqual(r_create.status_code, 200)
+                created = r_create.json()
+                self.assertTrue(created["saved"])
+                self.assertEqual(created["filename"], "evening_rain.md")
+                self.assertEqual(created["source"], "local")
+                self.assertFalse(created["is_example"])
+                self.assertTrue(created["has_local"])
+                self.assertFalse(created["is_overridden"])
+                self.assertTrue((briefs_dir / "evening_rain.md").is_file())
+                self.assertFalse((ROOT / "examples" / "evening_rain.md").exists())
+
+                # Duplicate names (including case-insensitive and shipped examples) return 409
+                for dup in ("evening_rain", "EVENING_RAIN.md", "morning_pause", "MORNING_PAUSE.md"):
+                    r_dup = self.client.post("/api/briefs", json={"name": dup, "content": "Duplicate"})
+                    self.assertEqual(r_dup.status_code, 409, f"Expected 409 for duplicate {dup}")
+
+                # Edit custom template
+                r_edit = self.client.put(
+                    "/api/briefs/evening_rain.md",
+                    json={"content": "# Session Brief: Evening Rain\n\nUpdated body.\r\n"},
+                )
+                self.assertEqual(r_edit.status_code, 200)
+                self.assertEqual(r_edit.json()["source"], "local")
+                self.assertEqual(
+                    self.client.get("/api/briefs/evening_rain.md").json()["content"],
+                    "# Session Brief: Evening Rain\n\nUpdated body.\n",
+                )
+
+                # Edit a shipped example -> writes override strictly to BRIEFS_DIR, never EXAMPLES_DIR
+                r_override = self.client.put(
+                    "/api/briefs/Morning_Pause.md",
+                    json={"content": "# Session Brief: Morning Pause\n\nLocal custom override."},
+                )
+                self.assertEqual(r_override.status_code, 200)
+                ov = r_override.json()
+                self.assertEqual(ov["filename"], "morning_pause.md")
+                self.assertEqual(ov["source"], "override")
+                self.assertTrue(ov["is_example"])
+                self.assertTrue(ov["has_local"])
+                self.assertTrue(ov["is_overridden"])
+                self.assertTrue((briefs_dir / "morning_pause.md").is_file())
+                self.assertEqual(example_path.read_text(encoding="utf-8"), original_example)
+                self.assertEqual(
+                    [b["filename"] for b in ov["briefs"]].count("morning_pause.md"),
+                    1,
+                )
+
+                r_loaded_ov = self.client.get("/api/briefs/morning_pause.md").json()
+                self.assertEqual(r_loaded_ov["source"], "override")
+                self.assertIn("Local custom override.", r_loaded_ov["content"])
+
+                # Reset overridden shipped example back to examples/ default
+                r_reset = self.client.delete("/api/briefs/morning_pause.md")
+                self.assertEqual(r_reset.status_code, 200)
+                reset_body = r_reset.json()
+                self.assertFalse(reset_body["deleted"])
+                self.assertTrue(reset_body["reset"])
+                self.assertEqual(reset_body["source"], "example")
+                self.assertFalse(reset_body["has_local"])
+                self.assertFalse(reset_body["is_overridden"])
+                self.assertEqual(reset_body["content"], original_example)
+                self.assertFalse((briefs_dir / "morning_pause.md").exists())
+                self.assertEqual(example_path.read_text(encoding="utf-8"), original_example)
+
+                # Deleting an un-overridden shipped example is rejected
+                r_del_ex = self.client.delete("/api/briefs/morning_pause.md")
+                self.assertEqual(r_del_ex.status_code, 400)
+                self.assertTrue(example_path.is_file())
+
+                # Delete custom template
+                r_del = self.client.delete("/api/briefs/evening_rain.md")
+                self.assertEqual(r_del.status_code, 200)
+                self.assertTrue(r_del.json()["deleted"])
+                self.assertFalse(r_del.json()["reset"])
+                self.assertFalse((briefs_dir / "evening_rain.md").exists())
+                self.assertEqual(self.client.get("/api/briefs/evening_rain.md").status_code, 404)
+
+                # Validation, traversal, reserved names, missing files, and symlink refusal
+                for bad_name in ("   ", ".md", "CON", "nul.md"):
+                    self.assertEqual(
+                        self.client.post("/api/briefs", json={"name": bad_name, "content": "Hello"}).status_code,
+                        400,
+                        f"Expected 400 for name={bad_name!r}",
+                    )
+                self.assertEqual(
+                    self.client.post("/api/briefs", json={"name": "blank_body", "content": "   \n"}).status_code,
+                    400,
+                )
+                self.assertEqual(
+                    self.client.put("/api/briefs/morning_pause.md", json={"content": "  \n"}).status_code,
+                    400,
+                )
+                for bad_url in (
+                    "/api/briefs/..%5CREADME.md",
+                    "/api/briefs/not_markdown.txt",
+                    "/api/briefs/CON.md",
+                ):
+                    self.assertEqual(self.client.put(bad_url, json={"content": "x"}).status_code, 400)
+                    self.assertEqual(self.client.delete(bad_url).status_code, 400)
+                self.assertEqual(self.client.put("/api/briefs/missing.md", json={"content": "x"}).status_code, 404)
+                self.assertEqual(self.client.delete("/api/briefs/missing.md").status_code, 404)
+
+                # Symlink refusal during write
+                briefs_root = briefs_dir.resolve()
+                with mock.patch.object(
+                    Path,
+                    "is_symlink",
+                    autospec=True,
+                    side_effect=lambda p: p.parent.resolve() == briefs_root,
+                ):
+                    self.assertEqual(
+                        self.client.put("/api/briefs/morning_pause.md", json={"content": "x"}).status_code,
+                        400,
+                    )
+
+        # Confirm tracked example file stayed untouched
+        self.assertEqual(example_path.read_text(encoding="utf-8"), original_example)
 
     def test_saved_prompts_crud_and_security(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -500,6 +782,8 @@ class TestAppAPI(unittest.TestCase):
             "stray_audio.flac",
             "briefs/evening_calm.md",
             "briefs/daily_mantras.md",
+            "briefs/morning_pause.md",
+            "briefs/daily_focus.md",
             "scripts/evening_calm.txt",
             "prompts/system_prompt.txt",
             "prompts/system_prompt_mantra.txt",
