@@ -191,9 +191,64 @@ output { color: var(--accent); font-variant-numeric: tabular-nums; }
   color: var(--muted);
   line-height: 1.35;
 }
-#echo-controls { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
-#echo-controls .segmented button[aria-pressed="true"] { color: var(--mint); background: #1c3734; }
-#echo-controls .row { margin-top: 4px; }
+.layer-controls {
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--field) 55%, var(--panel));
+}
+.layer-controls .segmented button[aria-pressed="true"] {
+  color: var(--mint);
+  background: #1c3734;
+  border-color: #35625c;
+}
+.layer-controls .row { margin-top: 4px; }
+.layer-shape-row { gap: 10px; }
+.layer-shape-row > label { flex-shrink: 0; }
+.layer-actions { flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.option-note {
+  color: var(--muted);
+  background: var(--soft);
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.layer-preview-btn {
+  color: var(--mint);
+  border-color: #345853;
+  background: #182b2a;
+  padding: 6px 11px;
+  font-size: 12.5px;
+}
+.layer-preview-btn:hover:not(:disabled) {
+  background: #213a38;
+  border-color: #467871;
+}
+.layer-preview-btn svg {
+  width: 14px;
+  height: 14px;
+  stroke: none;
+  fill: currentColor;
+}
+.layer-preview-btn.playing {
+  color: #132824;
+  background: var(--mint);
+  border-color: transparent;
+}
+.layer-preview-btn.playing:hover:not(:disabled) {
+  background: color-mix(in srgb, white 14%, var(--mint));
+}
+.layers-preview-bar {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid #30524d;
+  background: color-mix(in srgb, var(--field) 72%, #19302e 28%);
+}
+.layers-preview-bar .row { flex-wrap: wrap; gap: 8px; }
+.layers-preview-bar small { color: #b8dbd2; overflow-wrap: anywhere; }
 details { border-top: 1px solid var(--line); padding-top: 13px; }
 details + details { margin-top: -6px; }
 summary { display: flex; align-items: center; gap: 8px; color: #c9cbd9; font-size: 13px; font-weight: 550; list-style: none; }

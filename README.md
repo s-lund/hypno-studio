@@ -12,7 +12,7 @@ From PowerShell in this project folder, launch the configured installation with
 
 1. **Session** — Choose the text model, style (Trance, Mantra or Identity), length and session prompt. Each style uses its own system prompt (global voice persona, perspective rules, and TTS tag/pacing mechanics), shown right under **Session style** with one-click access to **System prompt & writing options**. Use the unified **Templates & saved prompts** picker and **+ New** / **Save** / **Delete** / **Reset default** controls to create, edit, and manage local starting templates (`briefs/*.md`) and versioned saved prompts (`saved_prompts/*.json`). Editing a built-in example writes a gitignored local override in `briefs/` without modifying `examples/`. Starting briefs (`.md`) hold session-specific topic, imagery, and section goals; briefs with a `Session style:` header automatically select the matching style and system prompt.
 2. **Script** — Generate and review the streamed text, load a file, or paste your own script to skip generation. **Restore** brings back the previous script after generation. **Check & fix** repairs garbled dashes, curly quotes and ellipses, normalizes tags and spells out numbers. **Preview selection** plays a passage with the current voice and mix.
-3. **Voice & export** — Select the speech model, preview voices and star a default for each model. Choose a background, optional reverb or echo, timing and file name. Render to play or download the MP3. Enable FLAC for a second, lossless file.
+3. **Voice & export** — Select the speech model, preview voices and star a default for each model. Layer optional pink noise, binaural beats, rhythmic pulse, reverb or echo, preview sound options live while adjusting parameters, choose timing and file name, and render to play or download the MP3. Enable FLAC for a second, lossless file.
 
 Studio remembers performance and model choices in this browser. It starts with Qwen4 when both shards are installed and falls back to Gemma when they are missing. Model selection takes effect when you generate or render. The header shows the loaded model and GPU memory at stage changes. The first preview for a voice and settings can take a minute or more. Cached previews play without loading a model.
 
@@ -97,11 +97,17 @@ Highlight part of the script and click **Preview selection**. Studio plays the c
 
 The preview player sits beneath the script. Only the latest preview mix stays in server memory. Changing the mix and previewing again reuses cached speech, as does a full render with the same lines and delivery. A short passage gets its own fades and loudness normalization, so the level may differ slightly from the full mix. Previewing leaves exports and speech reviews alone.
 
-### Add vocal echo
+### Add binaural beats, pulse and vocal echo
+
+In **Voice & export** (and **Session Builder**), you can layer **Pink noise**, **Binaural beats** and **Pulse** independently or together:
+
+- **Binaural beats** (headphones recommended) — Choose a **Delta**, **Theta**, **Alpha** or **Beta** preset, or adjust **Beat frequency** (0.5–40 Hz), **Carrier pitch** (80–500 Hz) and **Volume** (-45 to -6 dB).
+- **Pulse** (works on speakers or headphones) — Choose a **Slow**, **Delta**, **Theta** or **Alpha** preset and a **Soft**, **Isochronic** or **Thump** envelope shape, or adjust **Pulse rate** (0.5–40 Hz), **Tone pitch** (60–500 Hz), **Depth** (20–100%) and **Volume** (-45 to -6 dB).
+- **Instant preview** — Click **Preview binaural**, **Preview pulse**, **Preview pink noise** or **Preview combined mix** to hear the active sound options immediately without loading a speech model. Adjust any slider or preset while listening to hear changes live.
 
 **Vocal echo** starts off each time you open Studio. In **Voice & export**, check it to reveal **Long repeats** (1 second apart) and **Short echo** (40 ms apart). Adjust the delay, first repeat level and number of repeats. Each subsequent repeat is about 6 dB quieter. The displayed extra time lets the final repeat finish.
 
-Use **Preview selection** to compare the same passage with echo on and off. Echo and **Light vocal reverb** work independently or together. Both affect only the voice in the mix. Background audio, voice samples and individual takes stay unchanged. Saved reviews retain the original mix settings for revised exports.
+Use **Preview selection** to compare a script passage with your voice and all active layers. Echo and **Light vocal reverb** affect only the voice in the mix; background noise, binaural beats and pulse run continuously under the voice. Voice samples and individual speech review takes stay dry. Saved reviews retain the original mix settings for revised exports.
 
 ### Save a new version
 
@@ -198,7 +204,7 @@ python run_session.py examples/voice_check.txt --only render --tts chatterbox --
 python render.py examples/voice_check.txt --tts qwen3 --voice ryan --bed binaural --beat 6 --reverb
 ```
 
-Both `render.py` and `run_session.py` require `--echo` to enable the effect. Use `--echo` alone for long repeats or `--echo --echo-delay-ms 40 --echo-db -23 --echo-repeats 3` for the short preset.
+Both `render.py` and `run_session.py` also accept `--binaural` (`--binaural-beat-hz`, `--binaural-carrier-hz`, `--binaural-db`), `--pulse` (`--pulse-rate-hz`, `--pulse-carrier-hz`, `--pulse-depth`, `--pulse-shape`, `--pulse-db`) and `--echo` (`--echo-delay-ms`, `--echo-db`, `--echo-repeats`). Use `--echo` alone for long repeats or `--echo --echo-delay-ms 40 --echo-db -23 --echo-repeats 3` for the short preset.
 
 Both `generate.py` and `run_session.py` accept `--parts` followed by one or more part names. With this option the default filename includes the style and selected parts. Without it, the CLI keeps the original brief filename stem. The older `generate.py --no-intro-outro` option selects Main only.
 
@@ -260,4 +266,4 @@ After cloning, enable the extra checks with `git config --local core.hooksPath .
 
 These are local path checks. They can be bypassed and cannot recognize personal text pasted into source files. Ignoring files does not remove older copies from history. Keep a separate private backup before switching to an older branch, cleaning ignored files, or moving the project.
 
-Run the automated checks with `.\.venv\Scripts\python.exe -m unittest discover -s tests`. The tests use temporary files and simulated model calls. Run `node --test tests/test_preferences.cjs tests/test_script_review.cjs` to check exact wording matches and script edits.
+Run the automated checks with `.\.venv\Scripts\python.exe -m unittest discover -s tests`. The tests use temporary files and simulated model calls. Run `node --test tests/test_preferences.cjs tests/test_script_review.cjs tests/test_templates.cjs tests/test_audio_layers.cjs` to check exact wording matches, script edits, templates and sound layer helpers.

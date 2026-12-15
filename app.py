@@ -30,6 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
+import audio_layers
 import generate as gen_mod
 import lint as lint_mod
 import run_session as session_mod
@@ -1575,6 +1576,7 @@ class PipelineManager:
         if req.reverb:
             cmd.append("--reverb")
         cmd.extend(vocal_echo.cli_args(req))
+        cmd.extend(audio_layers.cli_args(req))
         if req.export_flac:
             cmd.append("--flac")
 
@@ -1650,6 +1652,12 @@ class PipelineManager:
             elif "Applying vocal echo" in line:
                 job.stage = "Applying vocal echo..."
                 job.progress = 0.945
+            elif "Mixing binaural beats" in line:
+                job.stage = "Mixing binaural beats..."
+                job.progress = 0.948
+            elif "Mixing rhythmic pulse" in line:
+                job.stage = "Mixing rhythmic pulse..."
+                job.progress = 0.949
             elif "Mixing " in line and "background bed" in line:
                 job.stage = "Mixing background audio bed..."
                 job.progress = 0.95
@@ -1866,6 +1874,23 @@ class PreviewRequest(RenderRequest):
     last_line: int = Field(ge=1)
 
 
+class AudioOptionsPreviewRequest(BaseModel):
+    bed: Literal["none", "pink"] = "none"
+    bed_db: float = Field(default=-24.0, ge=-45.0, le=-6.0, allow_inf_nan=False)
+    binaural: bool = False
+    binaural_beat_hz: float = Field(default=audio_layers.BINAURAL_DEFAULT.beat_hz, ge=0.5, le=40.0, allow_inf_nan=False)
+    binaural_carrier_hz: float = Field(default=audio_layers.BINAURAL_DEFAULT.carrier_hz, ge=80.0, le=500.0, allow_inf_nan=False)
+    binaural_db: float = Field(default=audio_layers.BINAURAL_DEFAULT.db, ge=-45.0, le=-6.0, allow_inf_nan=False)
+    pulse: bool = False
+    pulse_rate_hz: float = Field(default=audio_layers.PULSE_DEFAULT.rate_hz, ge=0.5, le=40.0, allow_inf_nan=False)
+    pulse_carrier_hz: float = Field(default=audio_layers.PULSE_DEFAULT.carrier_hz, ge=60.0, le=500.0, allow_inf_nan=False)
+    pulse_depth: float = Field(default=audio_layers.PULSE_DEFAULT.depth, ge=0.2, le=1.0, allow_inf_nan=False)
+    pulse_shape: audio_layers.PulseShape = audio_layers.PULSE_DEFAULT.shape
+    pulse_db: float = Field(default=audio_layers.PULSE_DEFAULT.db, ge=-45.0, le=-6.0, allow_inf_nan=False)
+    duration_s: float = Field(default=8.0, ge=2.0, le=15.0, allow_inf_nan=False)
+    loop: bool = True
+
+
 class ExportNameRequest(BaseModel):
     filename: str = Field(min_length=1)
     output_dir: str = ""
@@ -1950,6 +1975,9 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
             # Bump alongside the web client when startup or job responses change incompatibly.
             "studio_api": 1,
             "echo_presets": {"long": vocal_echo.LONG._asdict(), "short": vocal_echo.SHORT._asdict()},
+            "binaural_presets": {k: v._asdict() for k, v in audio_layers.BINAURAL_PRESETS.items()},
+            "pulse_presets": {k: v._asdict() for k, v in audio_layers.PULSE_PRESETS.items()},
+            "pulse_shapes": list(audio_layers.PULSE_SHAPES),
             **options,
             "loaded_llm": session_mod.identify_llm(mgr.llm_base_url) if running else None,
             "llm_managed": mgr.owns_llm(),
@@ -2351,6 +2379,21 @@ def create_app(manager: PipelineManager | None = None) -> FastAPI:
         if not preview or preview[0] != token:
             raise HTTPException(404, "Preview expired. Preview the selection again.")
         return Response(preview[1], media_type="audio/mpeg")
+
+    @application.post("/api/audio-options/preview")
+    def api_audio_options_preview(req: AudioOptionsPreviewRequest) -> Response:
+        try:
+            wav = audio_layers.render_preview_wav(
+                bed=req.bed,
+                bed_db=req.bed_db,
+                binaural=audio_layers.binaural_from_options(req),
+                pulse=audio_layers.pulse_from_options(req),
+                duration_s=req.duration_s,
+                loop=req.loop,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     @application.get("/api/builder")
     def api_builder():

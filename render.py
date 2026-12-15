@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import audio_layers
 import model_catalog as catalog
 import vocal_echo
 
@@ -829,18 +830,57 @@ def synthesize_missing(
     return calls, warnings
 
 
-def finish_mix(voice_track, sample_rate, ffmpeg_bin, reverb, delay, bed, beat_hz, bed_db):
-    """Apply effects and generate one continuous bed for a complete voice track."""
+def finish_mix(
+    voice_track,
+    sample_rate,
+    ffmpeg_bin,
+    reverb,
+    delay,
+    bed,
+    beat_hz,
+    bed_db,
+    binaural: audio_layers.BinauralBeats | None = None,
+    pulse: audio_layers.Pulse | None = None,
+):
+    """Apply effects and generate continuous background/entrainment layers for a complete voice track."""
     if reverb:
         print("Applying light vocal reverb...")
         voice_track = apply_reverb_ffmpeg(voice_track, sample_rate, ffmpeg_bin)
     if delay:
         print(f"Applying vocal echo ({delay.delay_ms} ms, {delay.db:g} dB, {delay.repeats} repeats)...")
         voice_track = delay.apply(voice_track, sample_rate)
-    if bed != "none":
+    if binaural is None and pulse is None:
+        if bed != "none":
+            print(f"Mixing {bed} background bed (beat={beat_hz} Hz, level={bed_db} dB)...")
+            return mix_with_bed(voice_track, sample_rate, bed_type=bed, beat_hz=beat_hz, bed_db=bed_db)
+        return voice_track
+
+    active = voice_track[np.abs(voice_track) > 0.01]
+    voice_rms = float(np.sqrt(np.mean(active**2))) if active.size > 0 else 0.05
+    n_samples = len(voice_track)
+    mixed = np.stack([voice_track, voice_track], axis=1).astype(np.float32)
+
+    if bed != "none" and not (bed == "binaural" and binaural is not None):
         print(f"Mixing {bed} background bed (beat={beat_hz} Hz, level={bed_db} dB)...")
-        return mix_with_bed(voice_track, sample_rate, bed_type=bed, beat_hz=beat_hz, bed_db=bed_db)
-    return voice_track
+        bed_audio = generate_bed(n_samples, sample_rate, bed_type=bed, beat_hz=beat_hz)
+        mixed += bed_audio * np.float32(voice_rms * (10.0 ** (bed_db / 20.0)))
+    if binaural is not None:
+        print(
+            f"Mixing binaural beats ({binaural.beat_hz:g} Hz beat, "
+            f"{binaural.carrier_hz:g} Hz carrier, {binaural.db:g} dB)..."
+        )
+        mixed += binaural.generate(n_samples, sample_rate) * np.float32(voice_rms * (10.0 ** (binaural.db / 20.0)))
+    if pulse is not None:
+        print(
+            f"Mixing rhythmic pulse ({pulse.rate_hz:g} Hz, {pulse.shape}, "
+            f"{pulse.carrier_hz:g} Hz, {round(pulse.depth * 100)}%, {pulse.db:g} dB)..."
+        )
+        mixed += pulse.generate(n_samples, sample_rate) * np.float32(voice_rms * (10.0 ** (pulse.db / 20.0)))
+
+    peak = float(np.max(np.abs(mixed)))
+    if peak > 0.98:
+        mixed *= np.float32(0.98 / peak)
+    return mixed
 
 
 def render_script(
@@ -870,11 +910,35 @@ def render_script(
     echo_delay_ms: int = vocal_echo.LONG.delay_ms,
     echo_db: float = vocal_echo.LONG.db,
     echo_repeats: int = vocal_echo.LONG.repeats,
+    binaural: bool = False,
+    binaural_beat_hz: float = audio_layers.BINAURAL_DEFAULT.beat_hz,
+    binaural_carrier_hz: float = audio_layers.BINAURAL_DEFAULT.carrier_hz,
+    binaural_db: float = audio_layers.BINAURAL_DEFAULT.db,
+    pulse: bool = False,
+    pulse_rate_hz: float = audio_layers.PULSE_DEFAULT.rate_hz,
+    pulse_carrier_hz: float = audio_layers.PULSE_DEFAULT.carrier_hz,
+    pulse_depth: float = audio_layers.PULSE_DEFAULT.depth,
+    pulse_shape: audio_layers.PulseShape = audio_layers.PULSE_DEFAULT.shape,
+    pulse_db: float = audio_layers.PULSE_DEFAULT.db,
 ) -> dict[str, Any]:
     started = time.monotonic()
     delay = vocal_echo.Echo(echo_delay_ms, echo_db, echo_repeats) if echo else None
     if delay:
         delay.validate()
+    binaural_layer = (
+        audio_layers.BinauralBeats(binaural_beat_hz, binaural_carrier_hz, binaural_db)
+        if binaural
+        else None
+    )
+    if binaural_layer:
+        binaural_layer.validate()
+    pulse_layer = (
+        audio_layers.Pulse(pulse_rate_hz, pulse_carrier_hz, pulse_depth, pulse_shape, pulse_db)
+        if pulse
+        else None
+    )
+    if pulse_layer:
+        pulse_layer.validate()
     default_voice = default_voice or catalog.DEFAULT_VOICES[tts]
     if tts != "qwen3":
         model_id = catalog.TURBO_REPO if tts == "turbo" else catalog.CHATTERBOX_REPO
@@ -1102,7 +1166,18 @@ def render_script(
     timeline.append(np.zeros(int(round(sample_rate * 0.5)), dtype=np.float32))
     voice_track = np.concatenate(timeline).astype(np.float32)
 
-    final_audio = finish_mix(voice_track, sample_rate, ffmpeg_bin, reverb, delay, bed, beat_hz, bed_db)
+    final_audio = finish_mix(
+        voice_track,
+        sample_rate,
+        ffmpeg_bin,
+        reverb,
+        delay,
+        bed,
+        beat_hz,
+        bed_db,
+        binaural=binaural_layer,
+        pulse=pulse_layer,
+    )
 
     flac_path = output_mp3.with_suffix(".flac") if export_flac else None
     print(f"Normalizing to -16 LUFS and exporting {output_mp3} ...")
@@ -1216,6 +1291,7 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
         help="Apply light vocal reverb",
     )
     vocal_echo.add_arguments(parser)
+    audio_layers.add_arguments(parser)
     parser.add_argument(
         "--flac",
         action="store_true",
@@ -1290,6 +1366,16 @@ def main(argv: list[str] | None = None, session: SpeechSession | None = None) ->
             echo_delay_ms=args.echo_delay_ms,
             echo_db=args.echo_db,
             echo_repeats=args.echo_repeats,
+            binaural=args.binaural,
+            binaural_beat_hz=args.binaural_beat_hz,
+            binaural_carrier_hz=args.binaural_carrier_hz,
+            binaural_db=args.binaural_db,
+            pulse=args.pulse,
+            pulse_rate_hz=args.pulse_rate_hz,
+            pulse_carrier_hz=args.pulse_carrier_hz,
+            pulse_depth=args.pulse_depth,
+            pulse_shape=args.pulse_shape,
+            pulse_db=args.pulse_db,
             export_flac=args.flac,
             keep_chunks=args.keep_chunks,
             run_check=args.check,

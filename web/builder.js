@@ -46,10 +46,24 @@ function createSessionBuilder({apiFetch, showToast, browseFolder, editor, review
   function stop() {
     player.pause();
     audition.pause();
+    builderLayers.stop();
     stopPlayback();
   }
-  player.onplay = () => audition.pause();
-  audition.onplay = () => player.pause();
+  const builderLayers = createAudioLayersController({
+    root: el("builder-sound-layers"),
+    showToast,
+    onChange() {
+      setDirty(true);
+      totals();
+    },
+    onPlayStart() {
+      player.pause();
+      audition.pause();
+      stopPlayback();
+    },
+  });
+  player.onplay = () => { audition.pause(); builderLayers.stop(); };
+  audition.onplay = () => { player.pause(); builderLayers.stop(); };
 
   function view(builder) {
     stop();
@@ -104,6 +118,7 @@ function createSessionBuilder({apiFetch, showToast, browseFolder, editor, review
       if (control.type === "checkbox") control.checked = value;
       else control.value = value;
     }
+    builderLayers.setSettings(project || {});
     if (!project) fields.output_dir.value = editor().output_dir;
     player.pause();
     el("session-result").classList.add("hidden");
@@ -119,7 +134,7 @@ function createSessionBuilder({apiFetch, showToast, browseFolder, editor, review
   function settings() {
     return {
       name: el("project-name").value.trim(), entries,
-      bed: fields.bed.value, beat_hz: Number(fields.beat_hz.value), bed_db: Number(fields.bed_db.value),
+      ...builderLayers.getSettings(),
       echo: fields.echo.value, reverb: fields.reverb.checked, export_flac: fields.export_flac.checked,
       output_dir: fields.output_dir.value.trim(),
     };
@@ -179,11 +194,6 @@ function createSessionBuilder({apiFetch, showToast, browseFolder, editor, review
     if (count) seconds += 0.7 + (opts.reverb ? 0.688 : 0) + {off: 0, short: 0.12, long: 4}[opts.echo];
     el("session-duration").textContent = missing ? "—" : time(seconds);
     el("arrangement-count").textContent = count + (count === 1 ? " section" : " sections") + " including repeats";
-    el("session-bed").classList.toggle("hidden", opts.bed === "none");
-    fields.beat_hz.parentElement.classList.toggle("hidden", opts.bed !== "binaural");
-    // A hidden invalid input would prevent form submission without a visible error.
-    if (opts.bed === "none" && !fields.bed_db.validity.valid) fields.bed_db.value = -24;
-    if (opts.bed !== "binaural" && !fields.beat_hz.validity.valid) fields.beat_hz.value = 6;
     el("project-save").disabled = el("project-copy").disabled = el("session-export").disabled = !count || missing;
     el("session-preview").disabled = count < 2 || missing;
   }
@@ -417,10 +427,15 @@ function createSessionBuilder({apiFetch, showToast, browseFolder, editor, review
     busy = value;
     const locked = busy || saving;
     el("builder-controls").disabled = locked;
+    builderLayers.setLocked(locked);
     el("section-library").inert = locked;
     el("section-from-script").disabled = locked;
     el("studio-tab").disabled = el("builder-tab").disabled = locked;
     el("session-rows").inert = locked;
   }
-  return {lock};
+  return {
+    lock,
+    stopPreview: () => builderLayers.stop(),
+    setLayerPresets: (binaural, pulse, resetDefaults) => builderLayers.setPresets(binaural, pulse, resetDefaults),
+  };
 }

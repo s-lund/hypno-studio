@@ -357,6 +357,12 @@ class TestAppAPI(unittest.TestCase):
         self.assertEqual(data["studio_api"], 1)
         self.assertEqual(data["echo_presets"]["long"], {"delay_ms": 1000, "db": -21, "repeats": 4})
         self.assertEqual(data["echo_presets"]["short"], {"delay_ms": 40, "db": -23, "repeats": 3})
+        self.assertEqual(data["binaural_presets"]["theta"], {"beat_hz": 6.0, "carrier_hz": 180.0, "db": -24.0})
+        self.assertEqual(
+            data["pulse_presets"]["theta"],
+            {"rate_hz": 6.0, "carrier_hz": 160.0, "depth": 1.0, "shape": "isochronic", "db": -24.0},
+        )
+        self.assertEqual(data["pulse_shapes"], ["soft", "isochronic", "thump"])
         self.assertEqual(data["default_voice"], "serena")
         self.assertEqual(data["default_style"], "classic")
         style_ids = [s["id"] for s in data["session_styles"]]
@@ -1326,6 +1332,54 @@ class TestAppAPI(unittest.TestCase):
                 self.assertEqual(len(done_events), 1)
                 self.assertEqual(done_events[0]["result"]["voice"], "sohee")
                 self.assertIn("sohee", captured_cmd)
+
+    def test_audio_options_preview_endpoint_validates_and_streams_wav(self) -> None:
+        import soundfile as sf
+
+        # Empty selection rejected with 400
+        r_empty = self.client.post("/api/audio-options/preview", json={"bed": "none", "binaural": False, "pulse": False})
+        self.assertEqual(r_empty.status_code, 400)
+
+        # Invalid parameters rejected with 422
+        for bad in (
+            {"binaural": True, "binaural_beat_hz": 0.1},
+            {"binaural": True, "binaural_carrier_hz": 50},
+            {"binaural": True, "binaural_db": -5},
+            {"pulse": True, "pulse_rate_hz": 50},
+            {"pulse": True, "pulse_carrier_hz": 40},
+            {"pulse": True, "pulse_depth": 0.1},
+            {"pulse": True, "pulse_shape": "square"},
+            {"pulse": True, "pulse_db": -50},
+            {"binaural": True, "duration_s": 1.0},
+        ):
+            self.assertEqual(self.client.post("/api/audio-options/preview", json=bad).status_code, 422, bad)
+
+        # Valid combined preview returns stereo 24 kHz WAV
+        r_ok = self.client.post(
+            "/api/audio-options/preview",
+            json={
+                "bed": "pink",
+                "bed_db": -28,
+                "binaural": True,
+                "binaural_beat_hz": 7.5,
+                "binaural_carrier_hz": 190,
+                "binaural_db": -20,
+                "pulse": True,
+                "pulse_rate_hz": 1.5,
+                "pulse_carrier_hz": 100,
+                "pulse_depth": 0.85,
+                "pulse_shape": "thump",
+                "pulse_db": -22,
+                "duration_s": 2.0,
+            },
+        )
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertEqual(r_ok.headers["content-type"], "audio/wav")
+        self.assertEqual(r_ok.headers["cache-control"], "no-store")
+        wav, sr = sf.read(io.BytesIO(r_ok.content), dtype="float32")
+        self.assertEqual(sr, 24000)
+        self.assertEqual(wav.shape, (48000, 2))
+        self.assertGreater(float(abs(wav).max()), 0.02)
 
 
 if __name__ == "__main__":

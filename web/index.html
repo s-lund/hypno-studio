@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Hypno Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=16" />
+  <link rel="stylesheet" href="/static/styles.css?v=17" />
 </head>
 <body>
   <header class="topbar">
@@ -210,7 +210,7 @@
         <summary>Script tag guide</summary>
         <div class="stack guide">
           <p><code>[pause 2]</code> Add 0.5 to 10 seconds of silence. Adjacent spoken lines automatically use Line gap (0.6 s) and blank lines use Paragraph gap (1.2 s) when no pause tag is present.</p>
-          <p><strong>Mantra pacing:</strong> Narrator framing, cues, and praise rely on natural line/blank-line gaps (optional <code>[pause 1]</code> after a cue, max <code>[pause 2]</code> for a breath or round break). Longer pauses (<code>[pause 2.5]</code>–<code>[pause 8]</code>) follow repeatable first-person mantras (or standalone “Say it again.” repeats), scaled as <code>1 s + 0.4 s/word ÷ speed</code> (rounded to 0.5 s).</p>
+          <p><strong>Mantra pacing:</strong> Keep repeatable first-person mantras to at most 10 words. Narrator framing, cues, and praise rely on natural line/blank-line gaps (optional <code>[pause 1]</code> after a cue, max <code>[pause 2]</code> for a breath or round break). Longer pauses (<code>[pause 2.5]</code>–<code>[pause 8]</code>) follow repeatable first-person mantras (or standalone “Say it again.” / “Now say the words slower.” repeats), scaled as <code>1 s + 0.4 s/word ÷ speed</code> (rounded to 0.5 s; multiplied by <code>1.5×</code> for slower cues or <code>1.75×</code> for “even slower” / word-by-word, up to <code>[pause 10]</code>).</p>
           <p><code>[speed 0.9]</code> Set tempo from 0.6 to 1 without shifting pitch.</p>
           <p><code># Section</code> Mark a section without reading its name aloud.</p>
           <p data-qwen-only><code>[style: Speak softly.]</code> Direct Qwen’s delivery.</p>
@@ -265,19 +265,91 @@
         <p class="hint">Higher expression adds emphasis. Lower guidance can slow the delivery.</p>
         </div>
       </details>
-      <div class="field">
-        <label for="opt-bed">Background</label>
-        <select id="opt-bed">
-          <option value="none">Voice only</option><option value="pink">Pink noise</option><option value="binaural">Binaural beat · headphones</option>
+      <div class="field" id="studio-sound-layers">
+        <label for="opt-bed">Background noise</label>
+        <select id="opt-bed" data-layer="bed">
+          <option value="none">None</option><option value="pink">Pink noise</option>
         </select>
-        <div id="bed-controls" class="pair hidden">
-          <label id="beat-hz-wrap">Beat (Hz)<input id="opt-beat" type="number" min="1" max="40" step="0.5" value="6" /></label>
-          <label>Volume (dB)<input id="opt-bed-db" type="number" min="-45" max="-6" value="-24" /></label>
+        <fieldset id="bed-controls" class="field layer-controls hidden" data-layer="pink-controls" aria-label="Pink noise settings">
+          <div class="row"><label for="opt-bed-db">Volume</label><output for="opt-bed-db" data-layer-out="bed-db">-24 dB</output></div>
+          <input id="opt-bed-db" data-layer="bed-db" type="range" min="-45" max="-6" step="1" value="-24" />
+          <div class="row layer-actions">
+            <button type="button" id="preview-pink" class="btn layer-preview-btn" data-preview-layer="pink">Preview pink noise</button>
+            <span class="hint grow">Soft continuous 1/f noise bed.</span>
+          </div>
+        </fieldset>
+
+        <label class="check">
+          <input id="opt-binaural" data-layer="binaural-toggle" type="checkbox" autocomplete="off" aria-controls="binaural-controls" />
+          <span>Binaural beats</span>
+          <small class="option-note">headphones</small>
+        </label>
+        <fieldset id="binaural-controls" class="field layer-controls hidden" data-layer="binaural-controls" aria-label="Binaural beats settings">
+          <div class="segmented" role="group" aria-label="Binaural presets">
+            <button type="button" data-binaural-preset="delta">Delta</button>
+            <button type="button" data-binaural-preset="theta">Theta</button>
+            <button type="button" data-binaural-preset="alpha">Alpha</button>
+            <button type="button" data-binaural-preset="beta">Beta</button>
+          </div>
+          <div class="row"><label for="binaural-beat-hz">Beat frequency</label><output for="binaural-beat-hz" data-layer-out="binaural-beat-hz">6 Hz · Theta</output></div>
+          <input id="binaural-beat-hz" data-layer="binaural-beat-hz" type="range" min="0.5" max="40" step="0.5" value="6" />
+          <div class="row"><label for="binaural-carrier-hz">Carrier pitch</label><output for="binaural-carrier-hz" data-layer-out="binaural-carrier-hz">180 Hz</output></div>
+          <input id="binaural-carrier-hz" data-layer="binaural-carrier-hz" type="range" min="80" max="500" step="5" value="180" />
+          <div class="row"><label for="binaural-db">Volume</label><output for="binaural-db" data-layer-out="binaural-db">-24 dB</output></div>
+          <input id="binaural-db" data-layer="binaural-db" type="range" min="-45" max="-6" step="1" value="-24" />
+          <p class="hint" id="binaural-channels" data-layer="binaural-channels">Left 177 Hz · Right 183 Hz · Use stereo headphones.</p>
+          <div class="row layer-actions">
+            <button type="button" id="preview-binaural" class="btn layer-preview-btn" data-preview-layer="binaural">Preview binaural</button>
+            <span class="hint grow">Adjust sliders while listening.</span>
+          </div>
+        </fieldset>
+
+        <label class="check">
+          <input id="opt-pulse" data-layer="pulse-toggle" type="checkbox" autocomplete="off" aria-controls="pulse-controls" />
+          <span>Pulse</span>
+          <small class="option-note">isochronic / rhythmic</small>
+        </label>
+        <fieldset id="pulse-controls" class="field layer-controls hidden" data-layer="pulse-controls" aria-label="Pulse settings">
+          <div class="segmented" role="group" aria-label="Pulse presets">
+            <button type="button" data-pulse-preset="slow">Slow</button>
+            <button type="button" data-pulse-preset="delta">Delta</button>
+            <button type="button" data-pulse-preset="theta">Theta</button>
+            <button type="button" data-pulse-preset="alpha">Alpha</button>
+          </div>
+          <div class="row layer-shape-row">
+            <label>Shape</label>
+            <div class="segmented grow" role="group" aria-label="Pulse shape">
+              <button type="button" data-pulse-shape="soft">Soft</button>
+              <button type="button" data-pulse-shape="isochronic">Isochronic</button>
+              <button type="button" data-pulse-shape="thump">Thump</button>
+            </div>
+          </div>
+          <div class="row"><label for="pulse-rate-hz">Pulse rate</label><output for="pulse-rate-hz" data-layer-out="pulse-rate-hz">6 Hz · Theta</output></div>
+          <input id="pulse-rate-hz" data-layer="pulse-rate-hz" type="range" min="0.5" max="40" step="0.5" value="6" />
+          <div class="row"><label for="pulse-carrier-hz">Tone pitch</label><output for="pulse-carrier-hz" data-layer-out="pulse-carrier-hz">160 Hz</output></div>
+          <input id="pulse-carrier-hz" data-layer="pulse-carrier-hz" type="range" min="60" max="500" step="5" value="160" />
+          <div class="row"><label for="pulse-depth">Depth</label><output for="pulse-depth" data-layer-out="pulse-depth">100%</output></div>
+          <input id="pulse-depth" data-layer="pulse-depth" type="range" min="20" max="100" step="5" value="100" />
+          <div class="row"><label for="pulse-db">Volume</label><output for="pulse-db" data-layer-out="pulse-db">-24 dB</output></div>
+          <input id="pulse-db" data-layer="pulse-db" type="range" min="-45" max="-6" step="1" value="-24" />
+          <p class="hint" id="pulse-shape-hint" data-layer="pulse-shape-hint">Distinct rhythmic pulses. Works on speakers or headphones.</p>
+          <div class="row layer-actions">
+            <button type="button" id="preview-pulse" class="btn layer-preview-btn" data-preview-layer="pulse">Preview pulse</button>
+            <span class="hint grow">Adjust sliders while listening.</span>
+          </div>
+        </fieldset>
+
+        <div id="layers-preview-bar" class="layers-preview-bar hidden" data-layer="combined-bar">
+          <div class="row">
+            <button type="button" id="preview-layers" class="btn layer-preview-btn" data-preview-layer="combined">Preview combined mix</button>
+            <small id="layers-preview-summary" class="grow" data-layer="combined-summary"></small>
+          </div>
         </div>
+
         <label class="check"><input id="opt-reverb" type="checkbox" />Light vocal reverb</label>
         <label class="check"><input id="opt-echo" type="checkbox" autocomplete="off" disabled aria-controls="echo-controls" />Vocal echo</label>
         <p id="echo-unavailable" class="hint hidden">Restart Studio and refresh this page to enable echo.</p>
-        <fieldset id="echo-controls" class="field hidden" aria-label="Vocal echo settings">
+        <fieldset id="echo-controls" class="field layer-controls hidden" aria-label="Vocal echo settings">
           <div class="segmented" role="group" aria-label="Echo presets">
             <button type="button" data-echo-preset="long">Long repeats</button>
             <button type="button" data-echo-preset="short">Short echo</button>
@@ -405,20 +477,92 @@
           <label class="check"><input type="checkbox" name="reverb" />Light vocal reverb</label>
           <label class="check"><input type="checkbox" name="export_flac" />Also save FLAC</label>
         </div>
-        <div class="pair">
-          <label>Continuous background
-            <select name="bed">
-              <option value="none">Voice only</option><option value="pink">Pink noise</option>
-              <option value="binaural">Binaural beat · headphones</option>
-            </select>
+        <div id="builder-sound-layers" class="field">
+          <div class="pair">
+            <label>Continuous background
+              <select data-layer="bed">
+                <option value="none">None</option><option value="pink">Pink noise</option>
+              </select>
+            </label>
+            <label>Vocal echo
+              <select name="echo"><option value="off">Off</option><option value="short">Short echo</option><option value="long">Long repeats</option></select>
+            </label>
+          </div>
+          <fieldset class="field layer-controls hidden" data-layer="pink-controls" aria-label="Session pink noise settings">
+            <div class="row"><label for="builder-bed-db">Pink noise volume</label><output for="builder-bed-db" data-layer-out="bed-db">-24 dB</output></div>
+            <input id="builder-bed-db" data-layer="bed-db" type="range" min="-45" max="-6" step="1" value="-24" />
+            <div class="row layer-actions">
+              <button type="button" class="btn layer-preview-btn" data-preview-layer="pink">Preview pink noise</button>
+              <span class="hint grow">Soft continuous 1/f noise bed.</span>
+            </div>
+          </fieldset>
+
+          <label class="check">
+            <input id="builder-binaural" data-layer="binaural-toggle" type="checkbox" autocomplete="off" aria-controls="builder-binaural-controls" />
+            <span>Binaural beats</span>
+            <small class="option-note">headphones</small>
           </label>
-          <label>Vocal echo
-            <select name="echo"><option value="off">Off</option><option value="short">Short echo</option><option value="long">Long repeats</option></select>
+          <fieldset id="builder-binaural-controls" class="field layer-controls hidden" data-layer="binaural-controls" aria-label="Session binaural beats settings">
+            <div class="segmented" role="group" aria-label="Session binaural presets">
+              <button type="button" data-binaural-preset="delta">Delta</button>
+              <button type="button" data-binaural-preset="theta">Theta</button>
+              <button type="button" data-binaural-preset="alpha">Alpha</button>
+              <button type="button" data-binaural-preset="beta">Beta</button>
+            </div>
+            <div class="row"><label for="builder-binaural-beat-hz">Beat frequency</label><output for="builder-binaural-beat-hz" data-layer-out="binaural-beat-hz">6 Hz · Theta</output></div>
+            <input id="builder-binaural-beat-hz" data-layer="binaural-beat-hz" type="range" min="0.5" max="40" step="0.5" value="6" />
+            <div class="row"><label for="builder-binaural-carrier-hz">Carrier pitch</label><output for="builder-binaural-carrier-hz" data-layer-out="binaural-carrier-hz">180 Hz</output></div>
+            <input id="builder-binaural-carrier-hz" data-layer="binaural-carrier-hz" type="range" min="80" max="500" step="5" value="180" />
+            <div class="row"><label for="builder-binaural-db">Volume</label><output for="builder-binaural-db" data-layer-out="binaural-db">-24 dB</output></div>
+            <input id="builder-binaural-db" data-layer="binaural-db" type="range" min="-45" max="-6" step="1" value="-24" />
+            <p class="hint" data-layer="binaural-channels">Left 177 Hz · Right 183 Hz · Use stereo headphones.</p>
+            <div class="row layer-actions">
+              <button type="button" class="btn layer-preview-btn" data-preview-layer="binaural">Preview binaural</button>
+              <span class="hint grow">Adjust sliders while listening.</span>
+            </div>
+          </fieldset>
+
+          <label class="check">
+            <input id="builder-pulse" data-layer="pulse-toggle" type="checkbox" autocomplete="off" aria-controls="builder-pulse-controls" />
+            <span>Pulse</span>
+            <small class="option-note">isochronic / rhythmic</small>
           </label>
-        </div>
-        <div class="pair hidden" id="session-bed">
-          <label>Volume (dB)<input name="bed_db" type="number" min="-45" max="-6" value="-24" required /></label>
-          <label>Beat (Hz)<input name="beat_hz" type="number" min="1" max="40" step="0.5" value="6" required /></label>
+          <fieldset id="builder-pulse-controls" class="field layer-controls hidden" data-layer="pulse-controls" aria-label="Session pulse settings">
+            <div class="segmented" role="group" aria-label="Session pulse presets">
+              <button type="button" data-pulse-preset="slow">Slow</button>
+              <button type="button" data-pulse-preset="delta">Delta</button>
+              <button type="button" data-pulse-preset="theta">Theta</button>
+              <button type="button" data-pulse-preset="alpha">Alpha</button>
+            </div>
+            <div class="row layer-shape-row">
+              <label>Shape</label>
+              <div class="segmented grow" role="group" aria-label="Session pulse shape">
+                <button type="button" data-pulse-shape="soft">Soft</button>
+                <button type="button" data-pulse-shape="isochronic">Isochronic</button>
+                <button type="button" data-pulse-shape="thump">Thump</button>
+              </div>
+            </div>
+            <div class="row"><label for="builder-pulse-rate-hz">Pulse rate</label><output for="builder-pulse-rate-hz" data-layer-out="pulse-rate-hz">6 Hz · Theta</output></div>
+            <input id="builder-pulse-rate-hz" data-layer="pulse-rate-hz" type="range" min="0.5" max="40" step="0.5" value="6" />
+            <div class="row"><label for="builder-pulse-carrier-hz">Tone pitch</label><output for="builder-pulse-carrier-hz" data-layer-out="pulse-carrier-hz">160 Hz</output></div>
+            <input id="builder-pulse-carrier-hz" data-layer="pulse-carrier-hz" type="range" min="60" max="500" step="5" value="160" />
+            <div class="row"><label for="builder-pulse-depth">Depth</label><output for="builder-pulse-depth" data-layer-out="pulse-depth">100%</output></div>
+            <input id="builder-pulse-depth" data-layer="pulse-depth" type="range" min="20" max="100" step="5" value="100" />
+            <div class="row"><label for="builder-pulse-db">Volume</label><output for="builder-pulse-db" data-layer-out="pulse-db">-24 dB</output></div>
+            <input id="builder-pulse-db" data-layer="pulse-db" type="range" min="-45" max="-6" step="1" value="-24" />
+            <p class="hint" data-layer="pulse-shape-hint">Distinct rhythmic pulses. Works on speakers or headphones.</p>
+            <div class="row layer-actions">
+              <button type="button" class="btn layer-preview-btn" data-preview-layer="pulse">Preview pulse</button>
+              <span class="hint grow">Adjust sliders while listening.</span>
+            </div>
+          </fieldset>
+
+          <div class="layers-preview-bar hidden" data-layer="combined-bar">
+            <div class="row">
+              <button type="button" class="btn layer-preview-btn" data-preview-layer="combined">Preview combined mix</button>
+              <small class="grow" data-layer="combined-summary"></small>
+            </div>
+          </div>
         </div>
         <div class="field">
           <label for="session-folder">Save to</label>
@@ -630,12 +774,13 @@
     </form>
   </dialog>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/review.js?v=10"></script>
-  <script src="/static/builder.js?v=1"></script>
+  <script src="/static/audio-layers.js?v=1"></script>
+  <script src="/static/review.js?v=11"></script>
+  <script src="/static/builder.js?v=2"></script>
   <script src="/static/preferences.js?v=1"></script>
   <script src="/static/writing.js?v=2"></script>
   <script src="/static/script-review.js?v=1"></script>
   <script src="/static/templates.js?v=2"></script>
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>

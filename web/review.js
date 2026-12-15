@@ -1,5 +1,5 @@
 // The review always refers to a particular render, independent of editor changes.
-function createSpeechReview({ mix, sample, passage, submit, saveChoice, notify }) {
+function createSpeechReview({ mix, sample, passage, layers, stopLayers, submit, saveChoice, notify }) {
   const byId = id => document.getElementById(id);
   const panel = byId("audio-review");
   const open = byId("open-review");
@@ -41,6 +41,7 @@ function createSpeechReview({ mix, sample, passage, submit, saveChoice, notify }
     mix.pause();
     sample.pause();
     passage.pause();
+    stopLayers?.();
     active = control;
     control.textContent = "■ Stop";
     player.src = take.audio_url;
@@ -56,6 +57,7 @@ function createSpeechReview({ mix, sample, passage, submit, saveChoice, notify }
   mix.addEventListener("play", stop);
   sample.addEventListener("play", stop);
   passage.addEventListener("play", stop);
+  layers?.addEventListener("play", stop);
   open.addEventListener("click", () => panel.scrollIntoView({block: "start"}));
   byId("back-to-mix").addEventListener("click", () => mix.scrollIntoView({block: "center"}));
 
@@ -175,8 +177,11 @@ function createSpeechReview({ mix, sample, passage, submit, saveChoice, notify }
       const s = review.settings;
       byId("review-settings").textContent = [
         s.tts, s.voice, s.tts === "chatterbox" && `Expression ${s.exaggeration}, guidance ${s.cfg_weight}`,
-        s.bed === "none" ? "Voice only" : `${s.bed} ${s.bed_db} dB`,
-        s.bed === "binaural" && s.beat_hz + " Hz", s.reverb && "Reverb",
+        s.bed === "none" ? (!s.binaural && !s.pulse && "Voice only") : `${s.bed} ${s.bed_db} dB`,
+        s.bed === "binaural" && !s.binaural && s.beat_hz + " Hz",
+        s.binaural && `Binaural ${s.binaural_beat_hz} Hz (${s.binaural_carrier_hz} Hz · ${s.binaural_db} dB)`,
+        s.pulse && `Pulse ${s.pulse_rate_hz} Hz (${s.pulse_shape} · ${s.pulse_carrier_hz} Hz · ${Math.round(s.pulse_depth * 100)}% · ${s.pulse_db} dB)`,
+        s.reverb && "Reverb",
         s.echo && `Echo ${s.echo_delay_ms} ms · ${s.echo_db} dB · ${s.echo_repeats} ${s.echo_repeats === 1 ? "repeat" : "repeats"}`,
         `Line gap ${s.line_gap} s`, `Paragraph gap ${s.para_gap} s`,
         s.export_flac && "FLAC",

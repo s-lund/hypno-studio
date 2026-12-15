@@ -13,6 +13,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+import audio_layers
 import model_catalog as catalog
 import vocal_echo
 
@@ -98,6 +99,16 @@ class RenderRequest(BaseModel):
     bed: Literal["none", "pink", "binaural"] = "none"
     beat_hz: float = Field(default=6.0, ge=1.0, le=40.0)
     bed_db: float = Field(default=-24.0, ge=-45.0, le=-6.0)
+    binaural: bool = False
+    binaural_beat_hz: float = Field(default=audio_layers.BINAURAL_DEFAULT.beat_hz, ge=0.5, le=40.0, allow_inf_nan=False)
+    binaural_carrier_hz: float = Field(default=audio_layers.BINAURAL_DEFAULT.carrier_hz, ge=80.0, le=500.0, allow_inf_nan=False)
+    binaural_db: float = Field(default=audio_layers.BINAURAL_DEFAULT.db, ge=-45.0, le=-6.0, allow_inf_nan=False)
+    pulse: bool = False
+    pulse_rate_hz: float = Field(default=audio_layers.PULSE_DEFAULT.rate_hz, ge=0.5, le=40.0, allow_inf_nan=False)
+    pulse_carrier_hz: float = Field(default=audio_layers.PULSE_DEFAULT.carrier_hz, ge=60.0, le=500.0, allow_inf_nan=False)
+    pulse_depth: float = Field(default=audio_layers.PULSE_DEFAULT.depth, ge=0.2, le=1.0, allow_inf_nan=False)
+    pulse_shape: audio_layers.PulseShape = audio_layers.PULSE_DEFAULT.shape
+    pulse_db: float = Field(default=audio_layers.PULSE_DEFAULT.db, ge=-45.0, le=-6.0, allow_inf_nan=False)
     line_gap: float = Field(default=0.6, ge=0.0, le=5.0)
     para_gap: float = Field(default=1.2, ge=0.0, le=10.0)
     export_flac: bool = False

@@ -134,11 +134,7 @@
     optEcho: document.getElementById("opt-echo"),
     echoControls: document.getElementById("echo-controls"),
     optFlac: document.getElementById("opt-flac"),
-    optBed: document.getElementById("opt-bed"),
-    bedControls: document.getElementById("bed-controls"),
-    beatHzWrap: document.getElementById("beat-hz-wrap"),
-    optBeat: document.getElementById("opt-beat"),
-    optBedDb: document.getElementById("opt-bed-db"),
+    studioLayersRoot: document.getElementById("studio-sound-layers"),
     optLineGap: document.getElementById("opt-line-gap"),
     optParaGap: document.getElementById("opt-para-gap"),
     renderBtn: document.getElementById("render-btn"),
@@ -153,8 +149,21 @@
     toast: document.getElementById("toast"),
   };
 
+  const studioLayers = createAudioLayersController({
+    root: els.studioLayersRoot,
+    showToast,
+    onPlayStart() {
+      speechReview.stop();
+      stopSamplePlayback();
+      els.passagePlayer.pause();
+      els.audioPlayer.pause();
+      builder?.stopPreview();
+    },
+  });
+
   const speechReview = createSpeechReview({
     mix: els.audioPlayer, sample: sampleAudio, passage: els.passagePlayer,
+    layers: studioLayers.audio, stopLayers: () => studioLayers.stop(),
     submit: submitReview, saveChoice: saveTakeChoice, notify: showToast,
   });
   const qualityMode = document.getElementById("quality-mode");
@@ -296,6 +305,7 @@
     state.busy = isBusy;
     if (isBusy) {
       stopSamplePlayback();
+      studioLayers.stop();
       els.passagePlayer.pause();
     }
     updateControls();
@@ -381,6 +391,7 @@
     els.defaultVoice.disabled = waiting;
     els.optEcho.disabled = waiting || !state.echoPresets;
     els.echoControls.disabled = waiting || !state.echoPresets;
+    studioLayers.setLocked(waiting);
     for (const control of [els.profile, els.llm, els.tts, els.voice, els.exaggeration, els.cfg, els.importVoice]) {
       control.disabled = waiting;
     }
@@ -474,6 +485,7 @@
 
   els.preview.addEventListener("click", async () => {
     if (state.playing) return stopSamplePlayback();
+    studioLayers.stop();
     els.passagePlayer.pause();
     els.audioPlayer.pause();
     const voice = selectedVoice();
@@ -979,6 +991,8 @@
       if (initDefaults || !state.echoPresets) els.optEcho.checked = false;
       if (initDefaults && state.echoPresets) setEchoPreset("long");
       else updateEchoControls();
+      studioLayers.setPresets(status.binaural_presets, status.pulse_presets, initDefaults);
+      builder.setLayerPresets(status.binaural_presets, status.pulse_presets, initDefaults);
       populateModels(els.llm, state.llms, initDefaults);
       populateModels(els.tts, state.ttsModels, initDefaults);
       updateModels();
@@ -1891,12 +1905,6 @@
     button.addEventListener("click", () => setEchoPreset(button.dataset.echoPreset));
   }
 
-  els.optBed.addEventListener("change", () => {
-    const val = els.optBed.value;
-    els.bedControls.classList.toggle("hidden", val === "none");
-    els.beatHzWrap.classList.toggle("hidden", val !== "binaural");
-  });
-
   async function loadReviews(preferred = els.savedReview.value) {
     try {
       const {reviews} = await apiFetch("/api/reviews");
@@ -2083,9 +2091,7 @@
         echo_db: Number(echoFields.db.value),
         echo_repeats: Number(echoFields.repeats.value),
       } : {echo: false}),
-      bed: els.optBed.value,
-      beat_hz: parseFloat(els.optBeat.value) || 6.0,
-      bed_db: parseFloat(els.optBedDb.value) || -24.0,
+      ...studioLayers.getSettings(),
       line_gap: Number(els.optLineGap.value || 0.6),
       para_gap: Number(els.optParaGap.value || 1.2),
     };
@@ -2162,10 +2168,12 @@
   els.passagePlayer.addEventListener("play", () => {
     els.audioPlayer.pause();
     stopSamplePlayback();
+    studioLayers.stop();
   });
   els.audioPlayer.addEventListener("play", () => {
     els.passagePlayer.pause();
     stopSamplePlayback();
+    studioLayers.stop();
   });
 
   els.openFolderBtn.addEventListener("click", async () => {
@@ -2214,6 +2222,7 @@
     stopPlayback() {
       speechReview.stop();
       stopSamplePlayback();
+      studioLayers.stop();
       els.passagePlayer.pause();
       els.audioPlayer.pause();
     },

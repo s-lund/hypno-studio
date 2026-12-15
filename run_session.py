@@ -13,6 +13,7 @@ from pathlib import Path
 
 import requests
 
+import audio_layers
 import generate
 import model_catalog as catalog
 import vocal_echo
@@ -295,6 +296,7 @@ def main() -> int:
     parser.add_argument("--beat", type=float, default=6.0, help="Binaural beat Hz (default: 6.0)")
     parser.add_argument("--reverb", action="store_true", help="Apply light vocal reverb")
     vocal_echo.add_arguments(parser)
+    audio_layers.add_arguments(parser)
     parser.add_argument("--flac", action="store_true", help="Also export FLAC")
     parser.add_argument("--keep-chunks", action="store_true", help="Save per-line WAV chunks")
     parser.add_argument("--check", action="store_true", help="Verify chunks with faster-whisper")
@@ -307,6 +309,11 @@ def main() -> int:
             vocal_echo.Echo(args.echo_delay_ms, args.echo_db, args.echo_repeats).validate()
         except ValueError as exc:
             parser.error(str(exc))
+    try:
+        audio_layers.binaural_from_options(args)
+        audio_layers.pulse_from_options(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.serve:
         return subprocess.call(llama_command(args.port, args.llm, args.ngl, args.ctx, profile=args.profile))
@@ -423,6 +430,7 @@ def main() -> int:
             if args.reverb:
                 render_cmd.append("--reverb")
             render_cmd.extend(vocal_echo.cli_args(args))
+            render_cmd.extend(audio_layers.cli_args(args))
             if args.flac:
                 render_cmd.append("--flac")
             if args.keep_chunks:

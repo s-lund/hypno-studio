@@ -640,3 +640,81 @@ class ReviewWorkflow(unittest.TestCase):
             })
             self.assertEqual(response.status_code, 400)
         self.assertFalse(self.commands)
+
+    def test_binaural_and_pulse_mix_into_render_preview_review_and_builder(self):
+        opts = dict(script="Clouds.", filename="clouds", output_dir=str(self.root),
+                    review="quick", auto_lint=False)
+        layers = dict(
+            bed="pink",
+            bed_db=-26.0,
+            binaural=True,
+            binaural_beat_hz=8.0,
+            binaural_carrier_hz=210.0,
+            binaural_db=-20.0,
+            pulse=True,
+            pulse_rate_hz=2.0,
+            pulse_carrier_hz=120.0,
+            pulse_depth=0.9,
+            pulse_shape="soft",
+            pulse_db=-22.0,
+        )
+        original = self.run_job("/api/render", **opts)
+        self.assertNotIn("--binaural", self.commands[-1])
+        self.assertNotIn("--pulse", self.commands[-1])
+        dry = Path(original["output_mp3"]).read_bytes()
+        dry_take = self.client.get(original["review"]["lines"][0]["audio_url"]).content
+
+        # Passage preview reuses cached speech and applies binaural + pulse.
+        preview = self.run_job("/api/preview", first_line=1, last_line=1, **opts, **layers)
+        self.assertIn("--cache-only", self.commands[-1])
+        self.assertIn("--binaural", self.commands[-1])
+        self.assertIn("--pulse", self.commands[-1])
+        wet_preview = self.client.get(preview["audio_url"]).content
+        self.assertNotEqual(wet_preview, dry)
+        wet_arr = np.frombuffer(wet_preview, np.float32).reshape(-1, 2)
+        self.assertEqual(wet_arr.shape[0], len(np.frombuffer(dry, np.float32)))
+        self.assertGreater(float(np.max(np.abs(wet_arr[:, 0] - wet_arr[:, 1]))), 0.005)
+
+        # Full render applies identical layers while keeping review takes dry.
+        rendered = self.run_job("/api/render", **opts, **layers)
+        self.assertEqual(Path(rendered["output_mp3"]).read_bytes(), wet_preview)
+        self.assertEqual(self.client.get(rendered["review"]["lines"][0]["audio_url"]).content, dry_take)
+
+        # Restart and export from saved review preserves binaural & pulse settings; old reviews stay dry.
+        old_file = app.SAVED_REVIEWS_DIR / (original["review"]["id"] + ".json")
+        saved = json.loads(old_file.read_bytes())
+        for key in list(layers):
+            if key not in ("bed", "bed_db"):
+                saved["request"].pop(key, None)
+        old_file.write_text(json.dumps(saved), encoding="utf-8")
+        self.restart()
+        rev_wet = self.run_job("/api/reviews/" + rendered["review"]["id"], action="export")
+        rev_dry = self.run_job("/api/reviews/" + original["review"]["id"], action="export")
+        self.assertEqual(Path(rev_wet["output_mp3"]).read_bytes(), wet_preview)
+        self.assertEqual(Path(rev_dry["output_mp3"]).read_bytes(), dry)
+        self.assertEqual(len(self.calls), 1)
+
+        # Session Builder persists and mixes binaural + pulse cleanly.
+        sec = self.run_job("/api/builder/sections", review_id=rendered["review"]["id"], name="Clouds", kind="main")["section"]
+        proj_body = dict(name="Layered", entries=[{"section": sec["id"]}], output_dir=str(self.root), **layers)
+        saved_proj = self.client.post("/api/builder/projects", json=proj_body)
+        self.assertEqual(saved_proj.status_code, 200, saved_proj.text)
+        restored = self.client.get("/api/builder").json()["projects"][0]
+        self.assertTrue(restored["binaural"])
+        self.assertEqual(restored["binaural_carrier_hz"], 210.0)
+        self.assertTrue(restored["pulse"])
+        self.assertEqual(restored["pulse_shape"], "soft")
+        mixed = self.run_job("/api/builder/mix", **restored)
+        mixed_arr = np.frombuffer(Path(mixed["output_mp3"]).read_bytes(), np.float32).reshape(-1, 2)
+        self.assertGreater(float(np.max(np.abs(mixed_arr[:, 0] - mixed_arr[:, 1]))), 0.005)
+
+        # Invalid binaural/pulse parameters rejected before rendering.
+        for bad in (
+            {"binaural": True, "binaural_beat_hz": 0.2},
+            {"binaural": True, "binaural_carrier_hz": 600},
+            {"pulse": True, "pulse_rate_hz": 45},
+            {"pulse": True, "pulse_depth": 0.1},
+            {"pulse": True, "pulse_shape": "saw"},
+        ):
+            self.assertEqual(self.client.post("/api/render", json={**opts, **bad}).status_code, 422)
+            self.assertEqual(self.client.post("/api/builder/mix", json={**proj_body, **bad}).status_code, 422)

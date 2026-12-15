@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
+import audio_layers
 import vocal_echo
 from studio_files import Digest, RenderRequest, file_hash, publish_files
 
@@ -60,6 +61,16 @@ class Project(BaseModel):
     bed: Literal["none", "pink", "binaural"] = "none"
     beat_hz: float = Field(default=6, ge=1, le=40)
     bed_db: float = Field(default=-24, ge=-45, le=-6)
+    binaural: bool = False
+    binaural_beat_hz: float = Field(default=audio_layers.BINAURAL_DEFAULT.beat_hz, ge=0.5, le=40.0, allow_inf_nan=False)
+    binaural_carrier_hz: float = Field(default=audio_layers.BINAURAL_DEFAULT.carrier_hz, ge=80.0, le=500.0, allow_inf_nan=False)
+    binaural_db: float = Field(default=audio_layers.BINAURAL_DEFAULT.db, ge=-45.0, le=-6.0, allow_inf_nan=False)
+    pulse: bool = False
+    pulse_rate_hz: float = Field(default=audio_layers.PULSE_DEFAULT.rate_hz, ge=0.5, le=40.0, allow_inf_nan=False)
+    pulse_carrier_hz: float = Field(default=audio_layers.PULSE_DEFAULT.carrier_hz, ge=60.0, le=500.0, allow_inf_nan=False)
+    pulse_depth: float = Field(default=audio_layers.PULSE_DEFAULT.depth, ge=0.2, le=1.0, allow_inf_nan=False)
+    pulse_shape: audio_layers.PulseShape = audio_layers.PULSE_DEFAULT.shape
+    pulse_db: float = Field(default=audio_layers.PULSE_DEFAULT.db, ge=-45.0, le=-6.0, allow_inf_nan=False)
     reverb: bool = False
     echo: Literal["off", "long", "short"] = "off"
     export_flac: bool = False
@@ -217,7 +228,20 @@ def mix(project, output, progress):
     progress("Mixing the session…", 0.6)
     ffmpeg = render.find_ffmpeg()
     delay = {"off": None, "long": vocal_echo.LONG, "short": vocal_echo.SHORT}[project.echo]
-    audio = render.finish_mix(voice, sr, ffmpeg, project.reverb, delay, project.bed, project.beat_hz, project.bed_db)
+    binaural = audio_layers.binaural_from_options(project)
+    pulse = audio_layers.pulse_from_options(project)
+    audio = render.finish_mix(
+        voice,
+        sr,
+        ffmpeg,
+        project.reverb,
+        delay,
+        project.bed,
+        project.beat_hz,
+        project.bed_db,
+        binaural=binaural,
+        pulse=pulse,
+    )
     progress("Normalizing and encoding audio…", 0.8)
     flac = output.with_suffix(".flac") if project.export_flac and not project.preview else None
     render.export_normalized(audio, sr, mp3_path=output, ffmpeg_bin=ffmpeg, flac_path=flac)
