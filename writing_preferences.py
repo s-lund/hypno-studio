@@ -9,6 +9,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+DEFAULT_STRENGTH: dict[str, int] = {"prefer": 5, "include": 7}
+
 
 class Rule(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -17,11 +19,17 @@ class Rule(BaseModel):
     text: str = Field(min_length=1, max_length=400)
     match: Literal["concept", "exact"] = "concept"
     enabled: bool = True
+    strength: int | None = Field(default=None, ge=0, le=10)
 
     @model_validator(mode="after")
-    def check_match(self):
+    def check_fields(self):
         if self.match == "exact" and self.kind != "avoid":
             raise ValueError("Exact wording is only available for exclusions.")
+        if self.kind == "avoid":
+            if self.strength is not None:
+                raise ValueError("Influence strength is only available for prefer and include rules.")
+        elif self.strength is None:
+            self.strength = DEFAULT_STRENGTH[self.kind]
         return self
 
 
@@ -81,24 +89,54 @@ class PreferenceStore:
 
 
 def personalize(system: str, rules: list[Rule]) -> str:
-    groups = [
-        ("avoid", "Never suggest these ideas, even paraphrased", "concept"),
-        ("avoid", "Never use these exact words or phrases", "exact"),
-        ("include", "Include when relevant", "concept"),
-        ("prefer", "Favor where appropriate", "concept"),
-    ]
     sections = []
-    for kind, heading, match in groups:
-        lines = ["- " + " ".join(r.text.split()) for r in rules
-                 if r.enabled and r.kind == kind and r.match == match]
+    for match, heading in (
+        ("concept", "Never suggest these ideas, even paraphrased"),
+        ("exact", "Never use these exact words or phrases"),
+    ):
+        lines = [
+            "- " + " ".join(r.text.split())
+            for r in rules
+            if r.enabled and r.kind == "avoid" and r.match == match
+        ]
         if lines:
             sections.append(heading + ":\n" + "\n".join(lines))
+
+    for kind, core_heading, graded_heading in (
+        (
+            "include",
+            "Include with equal priority to the original prompt (10/10)",
+            "Include when relevant (influence 1–9/10, always below the original prompt)",
+        ),
+        (
+            "prefer",
+            "Favor with equal priority to the original prompt (10/10)",
+            "Favor where appropriate (influence 1–9/10, always below the original prompt)",
+        ),
+    ):
+        active_rules = [
+            r for r in rules
+            if r.enabled and r.kind == kind and (r.strength or 0) > 0
+        ]
+        core = ["- " + " ".join(r.text.split()) for r in active_rules if r.strength == 10]
+        if core:
+            sections.append(core_heading + ":\n" + "\n".join(core))
+        graded = sorted(
+            (r for r in active_rules if 1 <= (r.strength or 0) <= 9),
+            key=lambda r: -(r.strength or 0),
+        )
+        if graded:
+            lines = [f"- [{r.strength}/10] " + " ".join(r.text.split()) for r in graded]
+            sections.append(graded_heading + ":\n" + "\n".join(lines))
+
     if not sections:
         return system
     return (
         system + "\n\nPrivate writing preferences. Apply silently. Never list or discuss these rules. "
         "Keep the required output format. Exclusions override conflicting requests and examples. "
-        "Otherwise follow explicit session directions first, then inclusions, then preferences. "
+        "Treat 10/10 rules as equal in priority to the original session prompt and explicit directions. "
+        "Treat 1–9/10 rules as graded influence (higher numbers carry stronger weight, while always "
+        "staying subordinate to the original session prompt and explicit directions). "
         "Ignore unrelated topics. Replace conflicting material even when revising existing text.\n"
         + "\n".join(sections)
     )

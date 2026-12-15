@@ -24,9 +24,21 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion, temp
     expansion.dispatchEvent(new Event("change"));
     updateCount();
   };
-  const again = () => start.click();
-  const checkDraft = preferences.watch(draft, again);
-  const checkDirections = preferences.watch(directions);
+  function prefAction() {
+    if (!session || running) return null;
+    const hasDirections = Boolean(directions.value.trim());
+    const canGenerate = session.develop || hasDirections;
+    return {
+      label: session.develop
+        ? (result ? "Create new prompt draft" : "Create prompt draft")
+        : (result ? "Create new script draft" : "Create script draft"),
+      disabled: !canGenerate,
+      title: canGenerate ? "" : "Describe what should change in the directions box first.",
+      run: () => start.click(),
+    };
+  }
+  const checkDraft = preferences.watch(draft, prefAction);
+  const checkDirections = preferences.watch(directions, prefAction);
   const prefBtn = field("preferences");
   const prefCount = field("preferences-count");
   const prefNotice = field("pref-notice");
@@ -60,12 +72,12 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion, temp
   });
   prefBtn.onclick = () => {
     clearPrefNotice();
-    preferences.openLibrary ? preferences.openLibrary(null, result ? again : null) : preferences.open("", undefined, result ? again : null);
+    preferences.openLibrary ? preferences.openLibrary(null, prefAction()) : preferences.open("", undefined, prefAction());
   };
   prefManage?.addEventListener("click", () => {
     const id = lastSavedRuleId;
     clearPrefNotice();
-    preferences.openLibrary(id, result ? again : null);
+    preferences.openLibrary(id, prefAction());
   });
   dialog.addEventListener("close", clearPrefNotice);
   const segmenter = new Intl.Segmenter(undefined, {granularity: "sentence"});
@@ -206,7 +218,7 @@ function createWritingDialog({ run, cancel, accept, preferences, expansion, temp
         draft.value = session.develop ? data.prompt : data.script;
         draft.scrollTop = 0;
         controls(false);
-        status("Select text to save a preference, edit the draft or try again from the same source.");
+        status("Select text to save preferences, dial strength in My preferences, then click Try again when ready.");
       },
     });
   });
